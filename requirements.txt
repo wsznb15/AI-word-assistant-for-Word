@@ -1,0 +1,17 @@
+# 运行项目所需依赖（Python 3.10+）
+# 安装：pip install -r requirements.txt
+
+# 调用 Claude 官方 API（默认接口协议）
+anthropic>=2.3.0
+
+# 调用 OpenAI 兼容接口（DeepSeek、通义、Kimi、OpenAI 等）
+requests>=2.31.0
+
+# 生成/读取 DOCX
+python-docx>=1.1.0
+
+# 可选的本地文件加密；关闭加密时程序不会导入它
+cryptography>=42.0.0
+
+# Windows 下“读取当前打开的 Word 文档”备选方案；其它平台会自动忽略
+pywin32>=306; sys_platform == "win32"

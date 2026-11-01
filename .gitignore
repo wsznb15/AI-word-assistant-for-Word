@@ -1,0 +1,47 @@
+# 本地论文数据、备份、版本与日志绝对不要提交
+data/
+*.log
+
+# 含 API Key / 加密口令的本地配置
+config.ini
+
+# Python 缓存与虚拟环境
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+
+# PyInstaller 构建中间物与输出
+build/
+dist/
+build_log.txt
+self_test_result.json
+
+# 编辑器/系统临时文件
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+*.lnk
+
+# 论文/导出文档与压缩包，防止误传私密内容
+*.docx
+*.doc
+*.pdf
+*.zip
+*.7z
+*.rar
+*.bak
+
+# 其他本地配置与凭据
+.env
+.env.*
+config.local.ini
+config.*.local.ini
+
+# 构建/可执行文件
+*.exe
+*.pyd
+*.dll
