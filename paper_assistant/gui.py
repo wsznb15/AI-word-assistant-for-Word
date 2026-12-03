@@ -1,9 +1,9 @@
 """tkinter 图形界面。
 
 界面布局：
-- 顶部：工具栏（保存、导入、读取 Word、导出、自动保存间隔、剪贴板开关）；
+- 顶部：两行工具栏（第一行文件操作，第二行剪贴板/Word 开关与状态）；
 - 左侧：论文正文编辑区；
-- 右侧：AI 辅助 / 版本历史 / 设置；
+- 右侧：自动保存间隔 + AI 辅助 / 版本历史 / 设置；
 - 底部：状态栏与自动保存状态。
 
 线程模型：
@@ -38,6 +38,21 @@ from .config import (
     autosave_interval_choices,
 )
 from .crypto import CipherError, LocalCipher, encryption_status_text
+from .docx_watch import (
+    STATUS_ERROR as DOCX_STATUS_ERROR,
+    STATUS_IDLE as DOCX_STATUS_IDLE,
+    STATUS_OK as DOCX_STATUS_OK,
+    STATUS_PAUSED as DOCX_STATUS_PAUSED,
+    STATUS_READING as DOCX_STATUS_READING,
+    STATUS_STALE as DOCX_STATUS_STALE,
+    STATUS_WAITING as DOCX_STATUS_WAITING,
+    DocxWatchMonitor,
+    DocxWatchSnapshot,
+    DocxWatchState,
+    find_open_docx,
+    validate_docx_watch_path,
+)
+from .wps_backup import WpsBackupSnapshot, WpsBackupWatcher
 from .logging_setup import setup_logging
 from .paths import resource_path
 from .sections import detect_sections, section_at_line, section_names
@@ -100,6 +115,11 @@ _SOURCE_LABELS = {
     "word_sync": "Word 后台同步",
     "word_sync_before": "Word 覆盖前",
     "word_sync_recovery": "Word 快照恢复",
+    "doc_watch": "文件监视",
+    "doc_watch_before": "文件覆盖前",
+    "doc_watch_recovery": "文件快照恢复",
+    "wps_backup": "WPS 草稿",
+    "wps_backup_before": "WPS 草稿覆盖前",
     "import": "文件导入",
     "import_before": "导入前快照",
     "ai": "AI 应用",
@@ -183,13 +203,31 @@ class PaperAssistantApp:
         self._word_sync_recovery_meta: dict[str, object] | None = None
         self._word_sync_logged_document = ""
 
+        # 文件监视状态（WPS/任意 docx，只读磁盘文件，不调用 COM）
+        self.docx_watch_monitor: DocxWatchMonitor | None = None
+        self._docx_watch_session = 0
+        self._docx_watch_state: DocxWatchState | None = None
+        self._docx_watch_last_text: str | None = None
+        self._docx_watch_document_name = ""
+        self._docx_watch_recovery_meta: dict[str, object] | None = None
+        self._docx_watch_logged_path = ""
+        self._docx_watch_pending_snapshot: DocxWatchSnapshot | None = None
+
+        # 实验性 WPS 备份快照监听（默认关闭，失败静默，不参与主路径）
+        self.wps_backup_watcher: WpsBackupWatcher | None = None
+        self._wps_backup_session = 0
+        self._wps_backup_last_time = ""
+        self._wps_backup_last_ts = 0.0
+
         self._build_styles()
         self._build_ui()
         self._bind_events()
         self._load_initial_document()
         self._start_clipboard_monitor()
         self._start_word_sync_monitor()
+        self._start_docx_watch_monitor()
         self._update_word_recovery_info()
+        self._update_docx_watch_recovery_info()
         self._refresh_versions()
         self._schedule_autosave()
         self._poll_queues()
@@ -197,9 +235,16 @@ class PaperAssistantApp:
             self._set_status(
                 "就绪。Word 后台同步已开启，等待已打开的 Word 文档。", "info"
             )
+        elif self.config.doc_watch_enabled:
+            self._set_status(
+                "就绪。文件监视已开启；在 WPS/Word 中修改后按 Ctrl+S 同步。",
+                "info",
+            )
         else:
             self._set_status(
-                "就绪。复制 Word 中的论文内容即可自动采集。", "info"
+                "就绪。WPS 用户请点左侧“监视 WPS/Word 文件…”或"
+                "“监视当前 WPS 文档”；修改后按 Ctrl+S 同步。",
+                "info",
             )
 
         self.root.after(500, self._show_startup_notices)
@@ -283,83 +328,84 @@ class PaperAssistantApp:
         )
         self.security_label.pack(side=tk.RIGHT, padx=(8, 0))
 
-        # ---------------- 工具栏 ----------------
+        # ---------------- 工具栏（两行，避免窄窗口裁切按钮） ----------------
         toolbar = ttk.Frame(self.root, padding=(14, 3, 14, 8))
         toolbar.pack(fill=tk.X)
 
+        # 第一行：文件与文档操作。
+        file_row = ttk.Frame(toolbar)
+        file_row.pack(fill=tk.X)
+
+        # WPS/文件监视入口放在最左侧，避免被旧 Word COM 按钮误导或被挤到屏幕外。
+        self.docx_watch_button = ttk.Button(
+            file_row,
+            text="监视 WPS/Word 文件…",
+            command=self._on_docx_watch_toolbar_action,
+        )
+        self.docx_watch_button.pack(side=tk.LEFT, padx=(0, 6))
+        self.docx_watch_detect_button = ttk.Button(
+            file_row,
+            text="监视当前 WPS 文档",
+            command=self._on_docx_watch_detect,
+        )
+        self.docx_watch_detect_button.pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Separator(file_row, orient=tk.VERTICAL).pack(
+            side=tk.LEFT, fill=tk.Y, padx=8
+        )
+
         self.save_button = ttk.Button(
-            toolbar, text="手动保存 (Ctrl+S)", command=self._on_manual_save
+            file_row, text="手动保存 (Ctrl+S)", command=self._on_manual_save
         )
         self.save_button.pack(side=tk.LEFT, padx=(0, 6))
 
         ttk.Button(
-            toolbar, text="导入文件", command=self._import_file
+            file_row, text="导入文件", command=self._import_file
         ).pack(side=tk.LEFT, padx=(0, 6))
 
         self.word_button = ttk.Button(
-            toolbar,
+            file_row,
             text=(
-                "重新锁定 Word"
+                "重新锁定 Word（仅 Microsoft Word）"
                 if self.config.word_sync_enabled
-                else "读取 Word（COM）"
+                else "读取 Word（仅 Microsoft Word）"
             ),
             command=self._on_word_toolbar_action,
         )
         self.word_button.pack(side=tk.LEFT, padx=(0, 6))
 
         ttk.Button(
-            toolbar, text="导出副本", command=self._export_copy
+            file_row, text="导出副本", command=self._export_copy
         ).pack(side=tk.LEFT, padx=(0, 6))
 
-        ttk.Separator(toolbar, orient=tk.VERTICAL).pack(
-            side=tk.LEFT, fill=tk.Y, padx=8
-        )
-
-        autosave_box = ttk.Frame(toolbar)
-        autosave_box.pack(side=tk.LEFT)
-        ttk.Label(autosave_box, text="自动保存").pack(side=tk.LEFT)
-        self.toolbar_interval_var = tk.StringVar()
-        self.toolbar_interval_combo = ttk.Combobox(
-            autosave_box,
-            textvariable=self.toolbar_interval_var,
-            state="readonly",
-            width=8,
-        )
-        self.toolbar_interval_combo.pack(side=tk.LEFT, padx=(6, 0))
-        self.toolbar_interval_combo.bind(
-            "<<ComboboxSelected>>", self._on_autosave_interval_selected
-        )
-        self._refresh_toolbar_interval_control()
-
-        ttk.Separator(toolbar, orient=tk.VERTICAL).pack(
-            side=tk.LEFT, fill=tk.Y, padx=8
-        )
+        # 第二行：开关与运行状态。
+        toggle_row = ttk.Frame(toolbar)
+        toggle_row.pack(fill=tk.X, pady=(6, 0))
 
         self.clipboard_enabled_var = tk.BooleanVar(
             value=self.config.clipboard_enabled
         )
         ttk.Checkbutton(
-            toolbar,
+            toggle_row,
             text="监听剪贴板",
             variable=self.clipboard_enabled_var,
             command=self._on_clipboard_toggle,
         ).pack(side=tk.LEFT)
 
-        ttk.Separator(toolbar, orient=tk.VERTICAL).pack(
+        ttk.Separator(toggle_row, orient=tk.VERTICAL).pack(
             side=tk.LEFT, fill=tk.Y, padx=8
         )
         self.word_sync_enabled_var = tk.BooleanVar(
             value=self.config.word_sync_enabled
         )
         ttk.Checkbutton(
-            toolbar,
-            text="后台同步 Word",
+            toggle_row,
+            text="后台同步 Word（仅 Microsoft Word）",
             variable=self.word_sync_enabled_var,
             command=self._on_word_sync_toggle,
         ).pack(side=tk.LEFT)
         self.word_sync_status_var = tk.StringVar(value="Word：关闭")
         self.word_sync_status_label = ttk.Label(
-            toolbar,
+            toggle_row,
             textvariable=self.word_sync_status_var,
             style="Muted.TLabel",
         )
@@ -386,6 +432,22 @@ class PaperAssistantApp:
             status_bar, textvariable=self.save_state_var, style="Muted.TLabel"
         )
         self.save_state_label.pack(side=tk.RIGHT, padx=(12, 0))
+
+        self.docx_watch_status_var = tk.StringVar(value="")
+        self.docx_watch_status_label = ttk.Label(
+            status_bar,
+            textvariable=self.docx_watch_status_var,
+            style="Muted.TLabel",
+        )
+        self.docx_watch_status_label.pack(side=tk.RIGHT, padx=(12, 0))
+
+        self.wps_backup_status_var = tk.StringVar(value="")
+        self.wps_backup_status_label = ttk.Label(
+            status_bar,
+            textvariable=self.wps_backup_status_var,
+            style="Muted.TLabel",
+        )
+        self.wps_backup_status_label.pack(side=tk.RIGHT, padx=(12, 0))
 
         # ---------------- 主区域 ----------------
         paned = ttk.Panedwindow(self.root, orient=tk.HORIZONTAL)
@@ -493,7 +555,24 @@ class PaperAssistantApp:
         self.editor.tag_configure("search_hit", background="#fef08a")
 
     def _build_side_panel(self, parent: ttk.Frame) -> None:
-        """右侧 Notebook：AI、版本、设置。"""
+        """右侧面板：自动保存间隔 + Notebook（AI、版本、设置）。"""
+        # 自动保存间隔从工具栏移到“设置”标签页上方，与设置入口同侧。
+        autosave_row = ttk.Frame(parent)
+        autosave_row.pack(fill=tk.X, pady=(0, 6))
+        ttk.Label(autosave_row, text="自动保存").pack(side=tk.LEFT)
+        self.toolbar_interval_var = tk.StringVar()
+        self.toolbar_interval_combo = ttk.Combobox(
+            autosave_row,
+            textvariable=self.toolbar_interval_var,
+            state="readonly",
+            width=8,
+        )
+        self.toolbar_interval_combo.pack(side=tk.LEFT, padx=(6, 0))
+        self.toolbar_interval_combo.bind(
+            "<<ComboboxSelected>>", self._on_autosave_interval_selected
+        )
+        self._refresh_toolbar_interval_control()
+
         self.notebook = ttk.Notebook(parent)
         self.notebook.pack(fill=tk.BOTH, expand=True)
         self.ai_tab = ttk.Frame(self.notebook, padding=10)
@@ -1131,6 +1210,169 @@ class PaperAssistantApp:
             justify=tk.LEFT,
         ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
+        # -------------------- 文件监视（WPS/任意 docx） --------------------
+        doc_watch_frame = ttk.LabelFrame(
+            inner, text="文件监视（WPS/任意 docx）", padding=10
+        )
+        doc_watch_frame.pack(fill=tk.X, pady=(0, 10))
+        doc_watch_frame.columnconfigure(1, weight=1)
+
+        self.set_docx_watch_enabled_var = tk.BooleanVar(
+            value=self.config.doc_watch_enabled
+        )
+        ttk.Checkbutton(
+            doc_watch_frame,
+            text="启用文件监视（只读 .docx 的磁盘变化，不调用 COM）",
+            variable=self.set_docx_watch_enabled_var,
+            command=self._on_docx_watch_toggle,
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=4)
+
+        ttk.Label(doc_watch_frame, text="文件路径").grid(
+            row=1, column=0, sticky="w", pady=4
+        )
+        path_row = ttk.Frame(doc_watch_frame)
+        path_row.grid(row=1, column=1, sticky="ew", pady=4)
+        path_row.columnconfigure(0, weight=1)
+        self.set_docx_watch_path_var = tk.StringVar(
+            value=self.config.doc_watch_path
+        )
+        ttk.Entry(
+            path_row, textvariable=self.set_docx_watch_path_var
+        ).grid(row=0, column=0, sticky="ew")
+        ttk.Button(
+            path_row, text="浏览…", command=self._browse_docx_watch_path
+        ).grid(row=0, column=1, padx=(6, 0))
+
+        ttk.Label(doc_watch_frame, text="轮询间隔").grid(
+            row=2, column=0, sticky="w", pady=4
+        )
+        doc_interval_row = ttk.Frame(doc_watch_frame)
+        doc_interval_row.grid(row=2, column=1, sticky="w", pady=4)
+        self.set_docx_watch_interval_var = tk.StringVar(
+            value=str(self.config.doc_watch_interval_ms)
+        )
+        ttk.Spinbox(
+            doc_interval_row,
+            from_=500,
+            to=10000,
+            increment=500,
+            width=7,
+            textvariable=self.set_docx_watch_interval_var,
+        ).pack(side=tk.LEFT)
+        ttk.Label(doc_interval_row, text="毫秒").pack(
+            side=tk.LEFT, padx=(4, 12)
+        )
+        ttk.Label(doc_interval_row, text="超时提醒").pack(side=tk.LEFT)
+        self.set_docx_watch_stale_var = tk.StringVar(
+            value=str(self.config.doc_watch_stale_warn_minutes)
+        )
+        ttk.Spinbox(
+            doc_interval_row,
+            from_=1,
+            to=1440,
+            increment=1,
+            width=6,
+            textvariable=self.set_docx_watch_stale_var,
+        ).pack(side=tk.LEFT, padx=(4, 0))
+        ttk.Label(doc_interval_row, text="分钟").pack(
+            side=tk.LEFT, padx=(4, 0)
+        )
+
+        self.docx_watch_detail_var = tk.StringVar(value="文件：未监视")
+        ttk.Label(
+            doc_watch_frame,
+            textvariable=self.docx_watch_detail_var,
+            style="Muted.TLabel",
+            wraplength=450,
+            justify=tk.LEFT,
+        ).grid(row=3, column=0, columnspan=2, sticky="w", pady=(4, 2))
+
+        doc_buttons = ttk.Frame(doc_watch_frame)
+        doc_buttons.grid(row=4, column=0, columnspan=2, sticky="w", pady=4)
+        ttk.Button(
+            doc_buttons,
+            text="选择监视文件…",
+            command=self._choose_docx_watch_file,
+        ).pack(side=tk.LEFT, padx=(0, 6))
+        ttk.Button(
+            doc_buttons,
+            text="载入最近文件快照",
+            command=self._load_docx_watch_recovery,
+        ).pack(side=tk.LEFT)
+
+        self.docx_watch_recovery_info_var = tk.StringVar(
+            value="最近文件快照：暂无"
+        )
+        ttk.Label(
+            doc_watch_frame,
+            textvariable=self.docx_watch_recovery_info_var,
+            style="Muted.TLabel",
+            wraplength=450,
+            justify=tk.LEFT,
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(2, 2))
+
+        ttk.Label(
+            doc_watch_frame,
+            text=(
+                "WPS 用户请用工具栏左侧的“监视当前 WPS 文档”；修改后按 Ctrl+S。\n"
+                "原理：只轮询磁盘上的 .docx/.wps 的修改时间和大小，变化后只读解析；\n"
+                "文件未保存时磁盘不变，所以同步延迟约等于保存间隔 + 轮询间隔。\n"
+                "不会调用 COM、不会启动/修改 WPS 或 Word。\n"
+                "不能监视数据目录内的文件；~$ 临时文件会被忽略。"
+            ),
+            style="Warning.TLabel",
+            wraplength=450,
+            justify=tk.LEFT,
+        ).grid(row=6, column=0, columnspan=2, sticky="w", pady=(4, 0))
+
+        ttk.Separator(doc_watch_frame, orient=tk.HORIZONTAL).grid(
+            row=7, column=0, columnspan=2, sticky="ew", pady=(8, 6)
+        )
+        self.set_wps_backup_enabled_var = tk.BooleanVar(
+            value=self.config.wps_backup_enabled
+        )
+        ttk.Checkbutton(
+            doc_watch_frame,
+            text="读取 WPS 备份快照（实验）",
+            variable=self.set_wps_backup_enabled_var,
+            command=self._on_wps_backup_toggle,
+        ).grid(row=8, column=0, columnspan=2, sticky="w", pady=2)
+        ttk.Label(
+            doc_watch_frame,
+            text="依赖 WPS 定时备份，间隔不固定，可能不可用；只读，失败静默。",
+            style="Muted.TLabel",
+            wraplength=450,
+            justify=tk.LEFT,
+        ).grid(row=9, column=0, columnspan=2, sticky="w", pady=(0, 4))
+        self.wps_backup_detail_var = tk.StringVar(value="WPS 备份：未启用")
+        ttk.Label(
+            doc_watch_frame,
+            textvariable=self.wps_backup_detail_var,
+            style="Muted.TLabel",
+            wraplength=450,
+            justify=tk.LEFT,
+        ).grid(row=10, column=0, columnspan=2, sticky="w", pady=(0, 2))
+
+        ttk.Separator(doc_watch_frame, orient=tk.HORIZONTAL).grid(
+            row=11, column=0, columnspan=2, sticky="ew", pady=(8, 6)
+        )
+        self.set_wps_native_enabled_var = tk.BooleanVar(
+            value=self.config.wps_native_enabled
+        )
+        ttk.Checkbutton(
+            doc_watch_frame,
+            text="允许监视 .wps 原生文件（实验）",
+            variable=self.set_wps_native_enabled_var,
+            command=self._on_wps_native_toggle,
+        ).grid(row=12, column=0, columnspan=2, sticky="w", pady=2)
+        ttk.Label(
+            doc_watch_frame,
+            text="格式不保证；若读取失败，请在 WPS 中另存为 .docx。",
+            style="Muted.TLabel",
+            wraplength=450,
+            justify=tk.LEFT,
+        ).grid(row=13, column=0, columnspan=2, sticky="w", pady=(0, 2))
+
         # -------------------- 安全状态 --------------------
         security_frame = ttk.LabelFrame(inner, text="安全与隐私", padding=10)
         security_frame.pack(fill=tk.X, pady=(0, 10))
@@ -1243,6 +1485,12 @@ class PaperAssistantApp:
             except (StorageError, CipherError) as exc:
                 self.logger.warning("启动时读取 Word 快照失败：%s", exc)
 
+            file_recovery: dict[str, object] | None = None
+            try:
+                file_recovery = self.storage.load_file_watch_recovery()
+            except (StorageError, CipherError) as exc:
+                self.logger.warning("启动时读取文件监视快照失败：%s", exc)
+
             use_word_recovery = False
             if word_recovery and isinstance(word_recovery.get("text"), str):
                 if latest is None:
@@ -1273,6 +1521,32 @@ class PaperAssistantApp:
                 )
                 self.logger.warning(
                     "current 缺失，已恢复 Word 后台快照：%s", doc_name
+                )
+            elif (
+                not use_word_recovery
+                and latest is None
+                and file_recovery is not None
+                and isinstance(file_recovery.get("text"), str)
+            ):
+                # 文件监视快照是低优先级兜底：只在没有 current、没有历史版本、
+                # 也没有 Word 后台快照时使用。
+                recovery_text = str(file_recovery.get("text") or "")
+                self.current_version_id = ""
+                self.last_saved_text = ""
+                self._set_editor_text(recovery_text)
+                self.editor.edit_reset()
+                self.dirty = True
+                self._docx_watch_recovery_meta = file_recovery
+                self._document_name = self._clean_document_name(
+                    file_recovery.get("document_name")
+                )
+                doc_name = self._document_name or "文件"
+                self._startup_notices.append(
+                    f"未找到 current 文稿，已恢复最近的文件监视快照"
+                    f"（{doc_name}）。程序会自动保存它。"
+                )
+                self.logger.warning(
+                    "current 缺失，已恢复文件监视快照：%s", doc_name
                 )
             elif latest is not None:
                 try:
@@ -2013,12 +2287,19 @@ class PaperAssistantApp:
                 previous_text=self.last_saved_text,
                 quiet=True,
             )
+        # Word 停止后，文件监视不再需要让位；补上期间挂起的那一份快照。
+        if not self._closing:
+            self._apply_pending_docx_watch_snapshot()
         self._update_word_sync_display(None)
         self._sync_word_toolbar_controls()
 
     def _sync_word_toolbar_controls(self) -> None:
         enabled = bool(self.config.word_sync_enabled)
-        target_text = "重新锁定 Word" if enabled else "读取 Word（COM）"
+        target_text = (
+            "重新锁定 Word（仅 Microsoft Word）"
+            if enabled
+            else "读取 Word（仅 Microsoft Word）"
+        )
         try:
             self.word_button.configure(text=target_text)
             if enabled:
@@ -2127,6 +2408,10 @@ class PaperAssistantApp:
                 previous_text=self.last_saved_text,
                 quiet=True,
             )
+
+        # Word 解除锁定后，把期间挂起的文件监视快照补镜像一次。
+        if lock_lost:
+            self._apply_pending_docx_watch_snapshot()
 
     def _handle_word_sync_snapshot(
         self, session: int, snapshot: WordDocumentSnapshot
@@ -2388,6 +2673,982 @@ class PaperAssistantApp:
         else:
             self._set_status("已载入 Word 快照，但保存失败。", "danger")
         self._update_word_recovery_info()
+
+    # ------------------------------------------------------------------
+    # 文件监视（WPS/任意 docx，只读磁盘文件，不调用 COM）
+    # ------------------------------------------------------------------
+    def _on_docx_watch_toolbar_action(self) -> None:
+        """工具栏“监视 WPS/Word 文件…”：未运行时选择文件，运行中点击停止。"""
+        active = (
+            self.docx_watch_monitor is not None
+            and self.docx_watch_monitor.is_running
+        )
+        self.logger.info(
+            "文件监视：工具栏按钮被点击（当前%s）",
+            "运行中" if active else "未运行",
+        )
+        if active:
+            self.logger.info("文件监视：用户点击停止")
+            self._stop_docx_watch_monitor(flush=True, save_config=True)
+            self._set_status("文件监视已停止。", "info")
+            return
+        self.logger.info("文件监视：用户点击选择文件")
+        self._choose_docx_watch_file()
+
+    def _on_docx_watch_detect(self) -> None:
+        """扫描 ~$ 锁文件，直接监视当前 WPS/Word 打开的文档。"""
+        self.logger.info("文件监视：尝试检测当前打开的 WPS/Word 文档")
+        found = find_open_docx(
+            self._docx_watch_candidate_dirs(),
+            allow_wps=self.config.wps_native_enabled,
+            logger=self.logger,
+        )
+        if found is None:
+            self.logger.info("文件监视：未检测到 ~$ 锁文件，改为手动选择")
+            self._set_status(
+                "未检测到正在打开的 WPS/Word 文档，请手动选择文件。",
+                "warning",
+            )
+            self._choose_docx_watch_file()
+            return
+        self.logger.info("文件监视：检测到打开的目标 %s", found)
+        self._start_docx_watch_with_path(str(found))
+
+    def _docx_watch_candidate_dirs(self) -> list[Path]:
+        """自动检测只扫描常见的顶层目录，避免大范围遍历。"""
+        home = Path.home()
+        candidates = [
+            home / "Desktop",
+            home / "OneDrive" / "Desktop",
+            home / "Documents",
+            home / "OneDrive" / "Documents",
+        ]
+        current = self.config.doc_watch_path.strip()
+        if current:
+            try:
+                candidates.insert(0, Path(current).expanduser().parent)
+            except OSError:
+                pass
+        seen: set[str] = set()
+        result: list[Path] = []
+        for candidate in candidates:
+            try:
+                resolved = candidate.expanduser().resolve()
+            except OSError:
+                continue
+            key = str(resolved).casefold()
+            if key in seen or not resolved.is_dir():
+                continue
+            seen.add(key)
+            result.append(resolved)
+        return result
+
+    def _docx_watch_filetypes(self) -> list[tuple[str, str]]:
+        if self.config.wps_native_enabled:
+            return [
+                ("WPS/Word 文档", "*.docx *.wps"),
+                ("Word 文档", "*.docx"),
+                ("WPS 文档", "*.wps"),
+                ("所有文件", "*.*"),
+            ]
+        return [("Word 文档", "*.docx"), ("所有文件", "*.*")]
+
+    def _resolve_docx_watch_path(self, path: str) -> str:
+        """相对路径按 config.ini 所在目录解析，与 data_dir 的规则一致。"""
+        candidate = Path(str(path or "").strip()).expanduser()
+        if not candidate.is_absolute():
+            candidate = self.config.config_path.parent / candidate
+        try:
+            return str(candidate.resolve())
+        except OSError:
+            return str(candidate.absolute())
+
+    def _choose_docx_watch_file(self) -> str:
+        """选择 .docx（实验开关开启时也含 .wps）并立即启动监视。"""
+        self.logger.info("文件监视：打开文件选择框")
+        title = "选择要监视的 docx 文件"
+        if self.config.wps_native_enabled:
+            title = "选择要监视的 docx / wps 文件"
+        path = filedialog.askopenfilename(
+            parent=self.root,
+            title=title,
+            filetypes=self._docx_watch_filetypes(),
+        )
+        if not path:
+            self.logger.info("文件监视：用户取消选择")
+            return ""
+        self.logger.info("文件监视：用户选择 %s", path)
+        return self._start_docx_watch_with_path(path)
+
+    def _browse_docx_watch_path(self) -> None:
+        """设置页“浏览…”：只更新路径；若已启用则立即重启监视。"""
+        self.logger.info("文件监视：设置页打开文件选择框")
+        title = "选择要监视的 docx 文件"
+        if self.config.wps_native_enabled:
+            title = "选择要监视的 docx / wps 文件"
+        path = filedialog.askopenfilename(
+            parent=self.root,
+            title=title,
+            filetypes=self._docx_watch_filetypes(),
+        )
+        if not path:
+            self.logger.info("文件监视：设置页取消选择")
+            return
+        self.logger.info("文件监视：设置页选择 %s", path)
+        resolved = self._resolve_docx_watch_path(path)
+        self.set_docx_watch_path_var.set(resolved)
+        if self.set_docx_watch_enabled_var.get():
+            self._start_docx_watch_with_path(resolved)
+
+    def _start_docx_watch_with_path(self, path: str) -> str:
+        """校验并启动对指定文件的监视；返回最终路径（失败返回空串）。"""
+        resolved = self._resolve_docx_watch_path(path)
+        self.logger.info("文件监视：尝试启动 %s", resolved)
+        error = validate_docx_watch_path(
+            resolved,
+            forbidden_dir=self.storage.data_dir,
+            allow_wps=self.config.wps_native_enabled,
+        )
+        if error:
+            self.logger.warning(
+                "文件监视目标被拒绝：%s（%s）", resolved, error
+            )
+            messagebox.showerror("无法监视文件", error, parent=self.root)
+            return ""
+
+        # 切换目标前先把当前镜像保存，避免丢失尚未落盘的内容。
+        if self._get_editor_text() != self.last_saved_text:
+            self._save_now(
+                source="doc_watch",
+                note="切换文件监视目标前保存",
+                previous_text=self.last_saved_text,
+                quiet=True,
+                document_name=(
+                    self._docx_watch_document_name or self._document_name
+                ),
+            )
+
+        self._stop_docx_watch_monitor(flush=False)
+        self.config.doc_watch_enabled = True
+        self.config.doc_watch_path = resolved
+        self.set_docx_watch_enabled_var.set(True)
+        self.set_docx_watch_path_var.set(resolved)
+        self._start_docx_watch_monitor(path=resolved)
+        try:
+            self.config.save()
+        except OSError as exc:
+            self.logger.exception("保存文件监视配置失败")
+            self._set_status(
+                f"文件监视已启动，但配置写入失败：{exc}", "warning"
+            )
+        self.logger.info(
+            "文件监视：已启动 %s（模式=%s）",
+            resolved,
+            Path(resolved).suffix.lower() or "unknown",
+        )
+        self._set_status(
+            f"开始监视：{Path(resolved).name}。在 WPS 中修改后请按 Ctrl+S；"
+            "未保存内容不会同步。",
+            "info",
+        )
+        return resolved
+
+    def _on_docx_watch_toggle(self) -> None:
+        """设置页开关：启用时必须有合法路径。"""
+        enabled = self.set_docx_watch_enabled_var.get()
+        path = self.set_docx_watch_path_var.get().strip()
+        if enabled and not path:
+            path = self._choose_docx_watch_file()
+            if not path:
+                self.set_docx_watch_enabled_var.set(False)
+                return
+        if enabled:
+            path = self._resolve_docx_watch_path(path)
+            self.logger.info("文件监视：设置页启用，路径=%s", path)
+            error = validate_docx_watch_path(
+                path,
+                forbidden_dir=self.storage.data_dir,
+                allow_wps=self.config.wps_native_enabled,
+            )
+            if error:
+                self.logger.warning(
+                    "文件监视目标被拒绝（设置页）：%s（%s）", path, error
+                )
+                messagebox.showerror("无法监视文件", error, parent=self.root)
+                self.set_docx_watch_enabled_var.set(False)
+                return
+            self.set_docx_watch_path_var.set(path)
+        else:
+            self.logger.info("文件监视：设置页关闭")
+
+        self._apply_docx_watch_runtime(enabled, path=path)
+        self.config.doc_watch_enabled = bool(enabled)
+        if path:
+            self.config.doc_watch_path = path
+        try:
+            self.config.save()
+        except OSError as exc:
+            self.logger.exception("保存文件监视开关失败")
+            self._set_status(
+                f"文件监视开关已临时生效，但配置写入失败：{exc}", "warning"
+            )
+
+    def _apply_docx_watch_runtime(
+        self, enabled: bool, *, path: str = ""
+    ) -> None:
+        """在运行中应用文件监视开关（不负责写 config.ini）。"""
+        self.config.doc_watch_enabled = bool(enabled)
+        if path:
+            self.config.doc_watch_path = path
+        if hasattr(self, "set_docx_watch_enabled_var"):
+            self.set_docx_watch_enabled_var.set(bool(enabled))
+        if hasattr(self, "set_docx_watch_path_var") and path:
+            self.set_docx_watch_path_var.set(path)
+
+        if enabled:
+            target = path or self.config.doc_watch_path
+            if not target:
+                self._update_docx_watch_display(
+                    DocxWatchState(
+                        code=DOCX_STATUS_IDLE,
+                        message="文件：未选择监视文件",
+                    )
+                )
+                self._sync_wps_backup_runtime()
+                return
+            current = (
+                self.docx_watch_monitor.current_path
+                if self.docx_watch_monitor is not None
+                else ""
+            )
+            target_resolved = self._resolve_docx_watch_path(target)
+            if (
+                self.docx_watch_monitor is not None
+                and self.docx_watch_monitor.is_running
+                and current == target_resolved
+            ):
+                self.docx_watch_monitor.set_interval_ms(
+                    self.config.doc_watch_interval_ms
+                )
+                self.docx_watch_monitor.set_stale_warn_minutes(
+                    self.config.doc_watch_stale_warn_minutes
+                )
+                self._sync_wps_backup_runtime(target_resolved)
+            else:
+                if self.docx_watch_monitor is not None:
+                    self._stop_docx_watch_monitor(flush=True)
+                self._start_docx_watch_monitor(path=target_resolved)
+        else:
+            self._stop_docx_watch_monitor(flush=True)
+        self._sync_docx_watch_toolbar_controls()
+
+    def _start_docx_watch_monitor(self, *, path: str | None = None) -> None:
+        target = (path or self.config.doc_watch_path).strip()
+        if not self.config.doc_watch_enabled or not target or self._closing:
+            self._update_docx_watch_display(
+                DocxWatchState(code=DOCX_STATUS_IDLE, message="文件：未监视")
+            )
+            return
+        if (
+            self.docx_watch_monitor is not None
+            and self.docx_watch_monitor.is_running
+        ):
+            self.docx_watch_monitor.set_interval_ms(
+                self.config.doc_watch_interval_ms
+            )
+            self.docx_watch_monitor.set_stale_warn_minutes(
+                self.config.doc_watch_stale_warn_minutes
+            )
+            self._sync_wps_backup_runtime(target)
+            return
+
+        error = validate_docx_watch_path(
+            target,
+            forbidden_dir=self.storage.data_dir,
+            allow_wps=self.config.wps_native_enabled,
+        )
+        if error:
+            self.logger.warning(
+                "文件监视启动被拒绝：%s（%s）", target, error
+            )
+            self._update_docx_watch_display(
+                DocxWatchState(
+                    code=DOCX_STATUS_ERROR, message=error, path=target
+                )
+            )
+            return
+
+        self._docx_watch_session += 1
+        session = self._docx_watch_session
+        self._docx_watch_state = None
+        self._docx_watch_last_text = None
+        self._docx_watch_document_name = ""
+        self._docx_watch_logged_path = ""
+        self._docx_watch_pending_snapshot = None
+        self.docx_watch_monitor = DocxWatchMonitor(
+            poll_interval_ms=self.config.doc_watch_interval_ms,
+            stale_warn_minutes=self.config.doc_watch_stale_warn_minutes,
+            forbidden_dir=self.storage.data_dir,
+            allow_wps=self.config.wps_native_enabled,
+            on_snapshot=lambda snapshot: self._result_queue.put(
+                ("docx_watch_snapshot", (session, snapshot))
+            ),
+            on_state=lambda state: self._result_queue.put(
+                ("docx_watch_state", (session, state))
+            ),
+            logger=self.logger,
+        )
+        if not self.docx_watch_monitor.set_path(target):
+            self.docx_watch_monitor = None
+            self._update_docx_watch_display(
+                DocxWatchState(
+                    code=DOCX_STATUS_ERROR,
+                    message="无法监视该文件。",
+                    path=target,
+                )
+            )
+            return
+        self.docx_watch_monitor.start()
+        self._sync_wps_backup_runtime(target)
+        self._sync_docx_watch_toolbar_controls()
+        self.logger.info(
+            "文件监视已启用：%s（轮询 %d ms）",
+            target,
+            self.config.doc_watch_interval_ms,
+        )
+
+    def _stop_docx_watch_monitor(
+        self, *, flush: bool = True, save_config: bool = False
+    ) -> None:
+        """停止文件监视线程；可选先保存当前镜像。"""
+        self._docx_watch_session += 1
+        monitor = self.docx_watch_monitor
+        self.docx_watch_monitor = None
+        was_active = monitor is not None
+        self.logger.info(
+            "文件监视：停止 %s",
+            monitor.current_path if monitor is not None else "（无）",
+        )
+        if monitor is not None:
+            try:
+                monitor.stop()
+            except Exception:
+                self.logger.exception("停止文件监视线程失败")
+        self._docx_watch_last_text = None
+        self._docx_watch_state = None
+        self._docx_watch_pending_snapshot = None
+        self._stop_wps_backup_watcher()
+        if (
+            flush
+            and was_active
+            and not self._closing
+            and self._get_editor_text() != self.last_saved_text
+        ):
+            self._save_now(
+                source="doc_watch",
+                note="停止文件监视前保存",
+                previous_text=self.last_saved_text,
+                quiet=True,
+                document_name=(
+                    self._docx_watch_document_name or self._document_name
+                ),
+            )
+        if save_config:
+            self.config.doc_watch_enabled = False
+            if hasattr(self, "set_docx_watch_enabled_var"):
+                self.set_docx_watch_enabled_var.set(False)
+            try:
+                self.config.save()
+            except OSError as exc:
+                self.logger.exception("保存文件监视配置失败：%s", exc)
+        self._update_docx_watch_display(
+            DocxWatchState(code=DOCX_STATUS_IDLE, message="文件：未监视")
+        )
+        self._sync_docx_watch_toolbar_controls()
+
+    def _sync_docx_watch_toolbar_controls(self) -> None:
+        active = (
+            self.docx_watch_monitor is not None
+            and self.docx_watch_monitor.is_running
+        )
+        try:
+            self.docx_watch_button.configure(
+                text="停止监视" if active else "监视 WPS/Word 文件…"
+            )
+        except (tk.TclError, AttributeError):
+            pass
+
+    def _update_docx_watch_display(
+        self, state: DocxWatchState | None
+    ) -> None:
+        """更新工具栏按钮、底部状态栏和设置页说明。"""
+        if not hasattr(self, "docx_watch_status_var"):
+            return
+
+        if not self.config.doc_watch_enabled:
+            short = ""
+            detail = "文件监视：未启用"
+            style = "Muted.TLabel"
+        elif state is None:
+            short = "文件：等待读取…"
+            detail = "文件监视正在启动…"
+            style = "Muted.TLabel"
+        else:
+            short = state.message
+            detail = state.message
+            if state.path:
+                detail += f"\n路径：{state.path}"
+            if state.code == DOCX_STATUS_OK:
+                style = "Success.TLabel"
+            elif state.code in {DOCX_STATUS_STALE, DOCX_STATUS_PAUSED}:
+                style = "Warning.TLabel"
+            elif state.code == DOCX_STATUS_ERROR:
+                style = "Danger.TLabel"
+            else:
+                style = "Muted.TLabel"
+
+        try:
+            self.docx_watch_status_var.set(short)
+            self.docx_watch_status_label.configure(style=style)
+        except (tk.TclError, AttributeError):
+            pass
+        if hasattr(self, "docx_watch_detail_var"):
+            try:
+                self.docx_watch_detail_var.set(detail)
+            except tk.TclError:
+                pass
+        self._sync_docx_watch_toolbar_controls()
+
+    def _handle_docx_watch_state(
+        self, session: int, state: DocxWatchState
+    ) -> None:
+        if (
+            session != self._docx_watch_session
+            or self._closing
+            or not self.config.doc_watch_enabled
+        ):
+            return
+        previous = self._docx_watch_state
+        self._docx_watch_state = state
+        if state.path:
+            self._docx_watch_document_name = Path(state.path).name
+        self._update_docx_watch_display(state)
+
+        previous_code = previous.code if previous else ""
+        if (
+            state.code == DOCX_STATUS_OK
+            and previous_code
+            in {
+                "",
+                DOCX_STATUS_IDLE,
+                DOCX_STATUS_WAITING,
+                DOCX_STATUS_READING,
+            }
+        ):
+            name = Path(state.path).name if state.path else "文件"
+            self._set_status(f"文件监视已就绪：{name}", "success")
+        elif state.code == DOCX_STATUS_STALE and previous_code != DOCX_STATUS_STALE:
+            self._set_status(state.message, "warning")
+        elif (
+            state.code in {DOCX_STATUS_PAUSED, DOCX_STATUS_ERROR}
+            and previous_code != state.code
+        ):
+            self._set_status(
+                state.message,
+                "warning" if state.code == DOCX_STATUS_PAUSED else "danger",
+            )
+            if (
+                self._docx_watch_last_text is not None
+                and self._get_editor_text() != self.last_saved_text
+            ):
+                self._save_now(
+                    source="doc_watch",
+                    note=f"文件监视暂停前保存（{state.message}）",
+                    previous_text=self.last_saved_text,
+                    quiet=True,
+                    document_name=(
+                        self._docx_watch_document_name or self._document_name
+                    ),
+                )
+
+    def _word_sync_is_locked(self) -> bool:
+        """Word 后台同步已锁定文档时，文件监视只更新状态、不抢编辑区。"""
+        return (
+            bool(self.config.word_sync_enabled)
+            and self._word_sync_state is not None
+            and self._word_sync_state.code == STATUS_LOCKED
+        )
+
+    def _handle_docx_watch_snapshot(
+        self, session: int, snapshot: DocxWatchSnapshot
+    ) -> None:
+        if (
+            session != self._docx_watch_session
+            or self._closing
+            or not self.config.doc_watch_enabled
+        ):
+            return
+        if self._word_sync_is_locked():
+            self._docx_watch_pending_snapshot = snapshot
+            self.logger.info(
+                "Word 同步已锁定，文件监视暂不镜像：%s", snapshot.name
+            )
+            return
+        self._apply_docx_watch_snapshot(snapshot)
+
+    def _apply_pending_docx_watch_snapshot(self) -> None:
+        """Word 解除锁定后，把期间挂起的文件快照补镜像一次。"""
+        snapshot = self._docx_watch_pending_snapshot
+        if snapshot is None or self._closing:
+            return
+        self._docx_watch_pending_snapshot = None
+        if not self.config.doc_watch_enabled:
+            return
+        self._apply_docx_watch_snapshot(snapshot)
+
+    def _apply_docx_watch_snapshot(self, snapshot: DocxWatchSnapshot) -> None:
+        """把文件内容镜像到编辑区，并立即保存为正式稿。"""
+        if self._word_sync_is_locked():
+            self._docx_watch_pending_snapshot = snapshot
+            return
+        self._docx_watch_pending_snapshot = None
+
+        # 若编辑区刚载入了比磁盘文件更新的 WPS 草稿，先不要用较旧的
+        # 已保存内容覆盖；等 WPS 真正保存（文件 mtime 变新）后再接管。
+        if self._wps_backup_last_ts and snapshot.mtime < self._wps_backup_last_ts:
+            self.logger.info(
+                "磁盘文件早于已载入的 WPS 草稿，暂不覆盖编辑区：%s",
+                snapshot.name,
+            )
+            return
+
+        # 磁盘文件成为权威内容后，不再显示“草稿”标记。
+        self._clear_wps_backup_status()
+
+        incoming = snapshot.text
+        current = self._get_editor_text()
+        if snapshot.path != self._docx_watch_logged_path:
+            self.logger.info(
+                "文件监视目标：%s（%s）", snapshot.name, snapshot.path
+            )
+            self._docx_watch_logged_path = snapshot.path
+
+        # 先写轻量恢复快照，防止程序异常退出时丢失最近一次读取。
+        try:
+            self.storage.save_file_watch_recovery(
+                incoming,
+                document_key=snapshot.document_key,
+                document_name=snapshot.name,
+                captured_at=snapshot.captured_at,
+                path=snapshot.path,
+            )
+            self._docx_watch_recovery_meta = {
+                "document_name": snapshot.name,
+                "document_key": snapshot.document_key,
+                "path": snapshot.path,
+                "captured_at": snapshot.captured_at,
+                "char_count": len(incoming),
+                "text": incoming,
+            }
+            self._update_docx_watch_recovery_info_from_snapshot(snapshot)
+        except Exception as exc:
+            self.logger.exception("写入文件监视恢复快照失败")
+            self._set_status(f"文件快照写入失败：{exc}", "warning")
+
+        if current == incoming:
+            self._docx_watch_last_text = incoming
+            self._docx_watch_document_name = snapshot.name
+            self._document_name = self._clean_document_name(snapshot.name)
+            return
+
+        first_sync = self._docx_watch_last_text is None
+        local_diverged = (
+            self._docx_watch_last_text is not None
+            and current != self._docx_watch_last_text
+        )
+        unsaved_local = current != self.last_saved_text
+
+        # 始终镜像，但先给本地/AI 改动留一条版本退路。
+        if current.strip() and (
+            (local_diverged and unsaved_local)
+            or (first_sync and unsaved_local)
+        ):
+            self._save_now(
+                source="doc_watch_before",
+                note="文件监视覆盖前快照",
+                previous_text=self.last_saved_text,
+                quiet=True,
+                document_name=self._document_name,
+            )
+        elif current.strip() and first_sync:
+            try:
+                record = self.versions.create_version(
+                    current,
+                    source="doc_watch_before",
+                    note="文件监视首次镜像前快照",
+                    sections=section_names(self._sections),
+                    document_name=self._document_name,
+                )
+                if record is not None:
+                    self.current_version_id = record.version_id
+                    self._refresh_versions(select_id=self.current_version_id)
+            except VersionError as exc:
+                self.logger.warning("文件覆盖前版本记录失败：%s", exc)
+
+        self._mirror_word_text(incoming)
+        self._docx_watch_last_text = incoming
+        self._docx_watch_document_name = snapshot.name
+        self._document_name = self._clean_document_name(snapshot.name)
+
+        saved = self._save_now(
+            source="doc_watch",
+            note=f"文件监视：{snapshot.name}",
+            previous_text=self.last_saved_text,
+            quiet=True,
+            document_name=snapshot.name,
+        )
+        if saved:
+            self._set_status(
+                f"已从文件镜像并保存：{snapshot.name}"
+                f"（{format_size(len(incoming))}）",
+                "success",
+            )
+        else:
+            self._set_status(
+                f"已镜像 {snapshot.name}，但保存失败，请检查数据目录。",
+                "danger",
+            )
+
+    def _update_docx_watch_recovery_info_from_snapshot(
+        self, snapshot: DocxWatchSnapshot
+    ) -> None:
+        if not hasattr(self, "docx_watch_recovery_info_var"):
+            return
+        self.docx_watch_recovery_info_var.set(
+            "最近文件快照："
+            f"{snapshot.name} · {format_size(len(snapshot.text))} · "
+            f"{self._short_time(snapshot.captured_at)}"
+        )
+
+    def _update_docx_watch_recovery_info(self) -> None:
+        """读取并刷新设置页中的最近文件监视快照说明。"""
+        if not hasattr(self, "docx_watch_recovery_info_var"):
+            return
+        try:
+            payload = self.storage.load_file_watch_recovery()
+        except (StorageError, CipherError) as exc:
+            self._docx_watch_recovery_meta = None
+            self.docx_watch_recovery_info_var.set(
+                f"最近文件快照：读取失败（{exc}）"
+            )
+            return
+        if not payload:
+            self._docx_watch_recovery_meta = None
+            self.docx_watch_recovery_info_var.set("最近文件快照：暂无")
+            return
+        self._docx_watch_recovery_meta = payload
+        self.docx_watch_recovery_info_var.set(
+            "最近文件快照："
+            f"{payload.get('document_name') or '文件'} · "
+            f"{format_size(int(payload.get('char_count') or 0))} · "
+            f"{self._short_time(payload.get('captured_at'))}"
+        )
+
+    def _load_docx_watch_recovery(self) -> None:
+        try:
+            payload = self.storage.load_file_watch_recovery()
+        except (StorageError, CipherError) as exc:
+            messagebox.showerror("读取失败", str(exc), parent=self.root)
+            return
+        if not payload:
+            messagebox.showinfo(
+                "没有快照",
+                "尚未生成文件监视快照。",
+                parent=self.root,
+            )
+            return
+        text = str(payload.get("text") or "")
+        name = self._clean_document_name(payload.get("document_name"))
+        name_label = name or "文件"
+        captured = self._short_time(payload.get("captured_at"))
+        warning = ""
+        if (
+            self.config.doc_watch_enabled
+            and self._docx_watch_state is not None
+        ):
+            warning = (
+                "\n\n注意：文件监视正在运行，若目标文件再次保存，"
+                "刚载入的快照会被后续内容覆盖。"
+            )
+        if not messagebox.askyesno(
+            "载入最近文件快照",
+            f"最近快照来自：{name_label}\n时间：{captured}\n"
+            f"字数：{format_size(len(text))}\n\n"
+            "载入会替换左侧当前编辑区，并先保留现有内容版本。"
+            f"{warning}\n\n继续吗？",
+            parent=self.root,
+        ):
+            return
+        if self._get_editor_text() != self.last_saved_text:
+            if not self._save_now(
+                source="doc_watch_before",
+                note="载入文件监视快照前保存",
+                previous_text=self.last_saved_text,
+                quiet=True,
+                document_name=self._document_name,
+            ):
+                if not messagebox.askyesno(
+                    "保存失败",
+                    "当前稿保存失败，仍要用快照替换编辑区吗？",
+                    parent=self.root,
+                ):
+                    return
+        self._mirror_word_text(text)
+        self._docx_watch_last_text = text
+        if name:
+            self._document_name = name
+        self.dirty = True
+        saved = self._save_now(
+            source="doc_watch_recovery",
+            note=f"载入文件监视快照（{captured}）",
+            previous_text=self.last_saved_text,
+            force=True,
+        )
+        if saved:
+            self._set_status("已载入最近文件监视快照并保存。", "success")
+        else:
+            self._set_status("已载入文件快照，但保存失败。", "danger")
+        self._update_docx_watch_recovery_info()
+
+    # ------------------------------------------------------------------
+    # 实验：WPS 本地备份快照（默认关闭，失败静默）
+    # ------------------------------------------------------------------
+    def _on_wps_backup_toggle(self) -> None:
+        enabled = self.set_wps_backup_enabled_var.get()
+        self.config.wps_backup_enabled = bool(enabled)
+        if enabled and not (
+            self.config.doc_watch_enabled and self.config.doc_watch_path
+        ):
+            self._set_status(
+                "WPS 备份快照是实验功能，请先启用并选择文件监视目标。",
+                "info",
+            )
+        self._sync_wps_backup_runtime()
+        try:
+            self.config.save()
+        except OSError as exc:
+            self.logger.exception("保存 WPS 备份开关失败")
+            self._set_status(
+                f"WPS 备份开关已临时生效，但配置写入失败：{exc}",
+                "warning",
+            )
+
+    def _on_wps_native_toggle(self) -> None:
+        enabled = self.set_wps_native_enabled_var.get()
+        self.config.wps_native_enabled = bool(enabled)
+        self.logger.info(
+            "文件监视：.wps 实验支持=%s", "开启" if enabled else "关闭"
+        )
+        try:
+            self.config.save()
+        except OSError as exc:
+            self.logger.exception("保存 .wps 实验开关失败")
+            self._set_status(
+                f".wps 开关已临时生效，但配置写入失败：{exc}", "warning"
+            )
+        # config.validate() 在关闭实验支持时可能清空 .wps 路径。
+        self.set_docx_watch_path_var.set(self.config.doc_watch_path)
+        if self.config.doc_watch_enabled:
+            self._apply_docx_watch_runtime(
+                self.config.doc_watch_enabled,
+                path=self.config.doc_watch_path,
+            )
+        self._sync_wps_backup_runtime()
+
+    def _sync_wps_backup_runtime(self, target_path: str = "") -> None:
+        """按“主文件监视已运行 + 实验开关打开”决定是否启动备份监听。"""
+        target = (target_path or self.config.doc_watch_path).strip()
+        main_active = (
+            self.docx_watch_monitor is not None
+            and self.docx_watch_monitor.is_running
+        )
+        if not (
+            self.config.doc_watch_enabled
+            and self.config.wps_backup_enabled
+            and main_active
+            and target
+            and not self._closing
+        ):
+            self._stop_wps_backup_watcher()
+            if not self.config.wps_backup_enabled:
+                self._update_wps_backup_detail("WPS 备份：未启用")
+            elif not self.config.doc_watch_enabled:
+                self._update_wps_backup_detail("WPS 备份：需先启用文件监视")
+            elif not target:
+                self._update_wps_backup_detail("WPS 备份：需先选择文件监视目标")
+            return
+
+        resolved = self._resolve_docx_watch_path(target)
+        if (
+            self.wps_backup_watcher is not None
+            and self.wps_backup_watcher.is_running
+            and self.wps_backup_watcher.current_target == resolved
+        ):
+            return
+        self._stop_wps_backup_watcher()
+        self._start_wps_backup_watcher(resolved)
+
+    def _start_wps_backup_watcher(self, target_path: str) -> None:
+        if self._closing or not self.config.wps_backup_enabled:
+            return
+        self._wps_backup_session += 1
+        session = self._wps_backup_session
+        self._wps_backup_last_time = ""
+        watcher = WpsBackupWatcher(
+            poll_interval_ms=5000,
+            allow_wps=self.config.wps_native_enabled,
+            on_snapshot=lambda snapshot: self._result_queue.put(
+                ("wps_backup_snapshot", (session, snapshot))
+            ),
+            logger=self.logger,
+        )
+        if not watcher.set_target(target_path):
+            self._update_wps_backup_detail("WPS 备份：目标文件不支持")
+            return
+        self.wps_backup_watcher = watcher
+        if not watcher.start():
+            self.wps_backup_watcher = None
+            self._update_wps_backup_detail("WPS 备份：启动失败")
+            return
+        self._update_wps_backup_detail(
+            "WPS 备份：已启用，等待新草稿（间隔不固定）"
+        )
+        self.logger.info("WPS 备份快照监听已启用：%s", target_path)
+
+    def _stop_wps_backup_watcher(self, *, clear_status: bool = True) -> None:
+        self._wps_backup_session += 1
+        watcher = self.wps_backup_watcher
+        self.wps_backup_watcher = None
+        if watcher is not None:
+            try:
+                watcher.stop()
+            except Exception:
+                self.logger.exception("停止 WPS 备份监听失败")
+        if clear_status:
+            self._wps_backup_last_time = ""
+            try:
+                self.wps_backup_status_var.set("")
+                self.wps_backup_status_label.configure(style="Muted.TLabel")
+            except (tk.TclError, AttributeError):
+                pass
+            self._update_wps_backup_detail("WPS 备份：未启用")
+
+    def _update_wps_backup_detail(self, text: str) -> None:
+        if hasattr(self, "wps_backup_detail_var"):
+            try:
+                self.wps_backup_detail_var.set(text)
+            except tk.TclError:
+                pass
+
+    def _clear_wps_backup_status(self) -> None:
+        """磁盘上的已保存 docx 成为权威内容后，清除“草稿”标记。"""
+        self._wps_backup_last_time = ""
+        self._wps_backup_last_ts = 0.0
+        try:
+            self.wps_backup_status_var.set("")
+            self.wps_backup_status_label.configure(style="Muted.TLabel")
+        except (tk.TclError, AttributeError):
+            pass
+        if not self.config.wps_backup_enabled:
+            self._update_wps_backup_detail("WPS 备份：未启用")
+        elif self.wps_backup_watcher is not None:
+            self._update_wps_backup_detail("WPS 备份：已启用，等待新草稿")
+
+    @staticmethod
+    def _format_wps_draft_time(snapshot: WpsBackupSnapshot) -> str:
+        try:
+            return datetime.strptime(
+                snapshot.stamp[:14], "%Y%m%d%H%M%S"
+            ).strftime("%H:%M")
+        except (TypeError, ValueError):
+            try:
+                return datetime.fromtimestamp(snapshot.mtime).strftime("%H:%M")
+            except (OSError, ValueError):
+                return "未知"
+
+    def _handle_wps_backup_snapshot(
+        self, session: int, snapshot: WpsBackupSnapshot
+    ) -> None:
+        """把 WPS 草稿镜像到编辑区；不立即保存为正式稿。
+
+        草稿只在前述“主文件监视已运行且实验开关打开”时才会到达这里。
+        失败静默是模块层的职责；GUI 只做状态提示。
+        """
+        if session != self._wps_backup_session or self._closing:
+            return
+        if not (self.config.doc_watch_enabled and self.config.wps_backup_enabled):
+            return
+        if self._word_sync_is_locked():
+            self.logger.info(
+                "Word 同步已锁定，忽略 WPS 草稿：%s", snapshot.document_name
+            )
+            return
+
+        # 安全阀：草稿必须比磁盘上最后保存的 docx 更新，避免旧草稿覆盖新文件。
+        target_mtime = 0.0
+        try:
+            target_mtime = os.stat(self.config.doc_watch_path).st_mtime
+        except OSError:
+            target_mtime = 0.0
+        if target_mtime and snapshot.captured_timestamp < target_mtime:
+            self.logger.info(
+                "WPS 草稿早于磁盘文件，已忽略：%s（草稿 %s）",
+                snapshot.document_name,
+                snapshot.captured_at,
+            )
+            self._update_wps_backup_detail(
+                "WPS 备份：忽略旧草稿 "
+                f"{self._format_wps_draft_time(snapshot)}"
+            )
+            return
+
+        incoming = snapshot.text
+        current = self._get_editor_text()
+        if current == incoming:
+            return
+
+        # 草稿覆盖前，先给当前编辑区留版本退路。
+        if current.strip() and current != self.last_saved_text:
+            self._save_now(
+                source="wps_backup_before",
+                note="WPS 草稿覆盖前快照",
+                previous_text=self.last_saved_text,
+                quiet=True,
+                document_name=self._document_name,
+            )
+
+        self._mirror_word_text(incoming)
+        if snapshot.document_name:
+            self._document_name = self._clean_document_name(
+                snapshot.document_name
+            )
+        self._wps_backup_last_time = snapshot.captured_at
+        self._wps_backup_last_ts = snapshot.captured_timestamp
+        draft_time = self._format_wps_draft_time(snapshot)
+        try:
+            self.wps_backup_status_var.set(f"草稿：{draft_time}")
+            self.wps_backup_status_label.configure(style="Warning.TLabel")
+        except (tk.TclError, AttributeError):
+            pass
+        self._update_wps_backup_detail(
+            f"WPS 备份：已载入草稿 {draft_time}"
+            f"（{snapshot.document_name}）"
+        )
+        self._set_status(
+            f"已载入 WPS 草稿（{draft_time}）。源文件尚未保存，"
+            "请核对后在 WPS 中 Ctrl+S。",
+            "warning",
+        )
 
     def _import_file(self) -> None:
         path = filedialog.askopenfilename(
@@ -3332,11 +4593,18 @@ class PaperAssistantApp:
             timeout = int(self.set_timeout_var.get())
             temperature = float(self.set_temperature_var.get())
             word_sync_seconds = int(self.set_word_sync_interval_var.get())
+            docx_watch_interval_ms = int(
+                self.set_docx_watch_interval_var.get()
+            )
+            docx_watch_stale_minutes = int(
+                self.set_docx_watch_stale_var.get()
+            )
         except ValueError:
             messagebox.showerror(
                 "设置无效",
-                "自动保存间隔、最大版本数、max_tokens、超时时间、Word 轮询间隔"
-                "必须为整数，temperature 必须为数字。",
+                "自动保存间隔、最大版本数、max_tokens、超时时间、"
+                "Word 轮询间隔、文件监视间隔和超时提醒必须为整数，"
+                "temperature 必须为数字。",
                 parent=self.root,
             )
             return
@@ -3345,6 +4613,39 @@ class PaperAssistantApp:
                 "设置无效", "Word 轮询间隔请设置为 1~10 秒。", parent=self.root
             )
             return
+        if not 500 <= docx_watch_interval_ms <= 10000:
+            messagebox.showerror(
+                "设置无效",
+                "文件监视轮询间隔请设置为 500~10000 毫秒。",
+                parent=self.root,
+            )
+            return
+        if not 1 <= docx_watch_stale_minutes <= 1440:
+            messagebox.showerror(
+                "设置无效",
+                "文件监视超时提醒请设置为 1~1440 分钟。",
+                parent=self.root,
+            )
+            return
+
+        docx_watch_path = self.set_docx_watch_path_var.get().strip()
+        if self.set_docx_watch_enabled_var.get() and not docx_watch_path:
+            messagebox.showerror(
+                "设置无效",
+                "已启用文件监视，但还没有选择 .docx 文件。",
+                parent=self.root,
+            )
+            return
+        if docx_watch_path:
+            docx_watch_path = self._resolve_docx_watch_path(docx_watch_path)
+            error = validate_docx_watch_path(
+                docx_watch_path,
+                forbidden_dir=self.storage.data_dir,
+                allow_wps=self.set_wps_native_enabled_var.get(),
+            )
+            if error:
+                messagebox.showerror("设置无效", error, parent=self.root)
+                return
         if not AUTOSAVE_INTERVAL_MIN <= interval <= AUTOSAVE_INTERVAL_MAX:
             messagebox.showerror(
                 "设置无效",
@@ -3384,6 +4685,12 @@ class PaperAssistantApp:
             "clipboard_mode": self.set_clipboard_mode_var.get(),
             "word_sync_enabled": self.set_word_sync_enabled_var.get(),
             "word_sync_poll_ms": word_sync_seconds * 1000,
+            "doc_watch_enabled": self.set_docx_watch_enabled_var.get(),
+            "doc_watch_path": docx_watch_path,
+            "doc_watch_interval_ms": docx_watch_interval_ms,
+            "doc_watch_stale_warn_minutes": docx_watch_stale_minutes,
+            "wps_backup_enabled": self.set_wps_backup_enabled_var.get(),
+            "wps_native_enabled": self.set_wps_native_enabled_var.get(),
         }
 
         old_word_sync_enabled = self.config.word_sync_enabled
@@ -3531,7 +4838,23 @@ class PaperAssistantApp:
                 "Word 后台同步开关已更新：%s",
                 "开启" if self.config.word_sync_enabled else "关闭",
             )
+        self.set_docx_watch_enabled_var.set(self.config.doc_watch_enabled)
+        self.set_docx_watch_path_var.set(self.config.doc_watch_path)
+        self.set_docx_watch_interval_var.set(
+            str(self.config.doc_watch_interval_ms)
+        )
+        self.set_docx_watch_stale_var.set(
+            str(self.config.doc_watch_stale_warn_minutes)
+        )
+        self._apply_docx_watch_runtime(
+            self.config.doc_watch_enabled,
+            path=self.config.doc_watch_path,
+        )
+        self.set_wps_backup_enabled_var.set(self.config.wps_backup_enabled)
+        self.set_wps_native_enabled_var.set(self.config.wps_native_enabled)
+        self._sync_wps_backup_runtime()
         self._update_word_recovery_info()
+        self._update_docx_watch_recovery_info()
         self._schedule_autosave()
         self._update_save_state()
         self.logger.info(
@@ -3618,9 +4941,21 @@ class PaperAssistantApp:
             elif kind == "word_error":
                 self.word_reading = False
                 self.word_button.state(["!disabled"])
-                self._set_status("Word 读取失败：" + str(payload), "danger")
-                messagebox.showerror("Word 读取失败", str(payload), parent=self.root)
-                self.logger.warning("Word 读取失败：%s", payload)
+                hint = (
+                    "\n\n如果使用的是 WPS：请点工具栏左侧的"
+                    "“监视 WPS/Word 文件…”或“监视当前 WPS 文档”。"
+                    "文件监视不需要 COM，在 WPS 中保存后自动镜像。"
+                )
+                self._set_status(
+                    "Word 读取失败：" + str(payload) + hint, "danger"
+                )
+                messagebox.showerror(
+                    "Word 读取失败", str(payload) + hint, parent=self.root
+                )
+                self.logger.warning(
+                    "Word 读取失败：%s（已提示 WPS 用户改用文件监视）",
+                    payload,
+                )
             elif kind == "word_sync_state":
                 try:
                     session, state = payload  # type: ignore[misc]
@@ -3639,6 +4974,37 @@ class PaperAssistantApp:
                     self.logger.warning("收到格式异常的 Word 同步快照消息")
                 except Exception:
                     self.logger.exception("处理 Word 同步快照时失败")
+            elif kind == "docx_watch_state":
+                try:
+                    session, state = payload  # type: ignore[misc]
+                    if isinstance(state, DocxWatchState):
+                        self._handle_docx_watch_state(int(session), state)
+                except (TypeError, ValueError):
+                    self.logger.warning("收到格式异常的文件监视状态消息")
+                except Exception:
+                    self.logger.exception("处理文件监视状态时失败")
+            elif kind == "docx_watch_snapshot":
+                try:
+                    session, snapshot = payload  # type: ignore[misc]
+                    if isinstance(snapshot, DocxWatchSnapshot):
+                        self._handle_docx_watch_snapshot(
+                            int(session), snapshot
+                        )
+                except (TypeError, ValueError):
+                    self.logger.warning("收到格式异常的文件监视快照消息")
+                except Exception:
+                    self.logger.exception("处理文件监视快照时失败")
+            elif kind == "wps_backup_snapshot":
+                try:
+                    session, snapshot = payload  # type: ignore[misc]
+                    if isinstance(snapshot, WpsBackupSnapshot):
+                        self._handle_wps_backup_snapshot(
+                            int(session), snapshot
+                        )
+                except (TypeError, ValueError):
+                    self.logger.warning("收到格式异常的 WPS 草稿消息")
+                except Exception:
+                    self.logger.exception("处理 WPS 草稿快照时失败")
 
         self._queue_after_id = self.root.after(100, self._poll_queues)
 
@@ -3680,6 +5046,10 @@ class PaperAssistantApp:
             self._stop_word_sync_monitor(flush=False)
         except Exception:
             self.logger.exception("关闭时停止 Word 后台同步失败")
+        try:
+            self._stop_docx_watch_monitor(flush=False)
+        except Exception:
+            self.logger.exception("关闭时停止文件监视失败")
         try:
             if hasattr(self, "clipboard_monitor"):
                 self.clipboard_monitor.stop()

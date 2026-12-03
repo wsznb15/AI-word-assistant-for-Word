@@ -25,6 +25,8 @@ import sys
 import time
 from pathlib import Path
 
+from paper_assistant import __version__
+
 
 def sha256_file(path: Path) -> str:
     digest = hashlib.sha256()
@@ -106,7 +108,7 @@ def main() -> int:
         "论文实时写作助手 - Windows 便携版\n"
         "================================\n"
         f"构建时间：{time.strftime('%Y-%m-%d %H:%M:%S')}\n"
-        f"程序版本：1.0.0\n"
+        f"程序版本：{__version__}\n"
         f"文件：{exe_path.name}\n"
         f"大小：{size_mb:.2f} MB\n"
         f"SHA-256：{digest}\n"

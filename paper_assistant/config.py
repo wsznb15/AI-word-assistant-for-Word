@@ -17,6 +17,13 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .docx_watch import (
+    DOC_WATCH_INTERVAL_MAX_MS,
+    DOC_WATCH_INTERVAL_MIN_MS,
+    DOC_WATCH_STALE_MAX_MINUTES,
+    DOC_WATCH_STALE_MIN_MINUTES,
+    validate_docx_watch_path,
+)
 from .utils import atomic_write_text
 
 # AI 服务的系统提示词默认值。用户可以在 config.ini 的 system_prompt 中覆盖。
@@ -127,6 +134,18 @@ class AppConfig:
     # [word_sync]
     word_sync_enabled: bool = True
     word_sync_poll_ms: int = 2000
+
+    # [doc_watch]
+    # 监视一个已打开的 .docx（WPS/Word 均可），只读取磁盘文件，不调用 COM。
+    doc_watch_enabled: bool = False
+    doc_watch_path: str = ""
+    doc_watch_interval_ms: int = 2000
+    doc_watch_stale_warn_minutes: int = 10
+    # 实验功能：读取 WPS 本地备份快照，弥补“未保存内容看不到”的缺口。
+    # 仅当 doc_watch_enabled=True 且 doc_watch_path 非空时生效。
+    wps_backup_enabled: bool = False
+    # 实验：允许把 WPS 原生 .wps 文件作为主监视目标（格式不保证）。
+    wps_native_enabled: bool = False
 
     # [storage]
     save_txt: bool = True
@@ -257,6 +276,22 @@ class AppConfig:
             word_sync_poll_ms=_parse_int(
                 get("word_sync", "poll_interval_ms", "2000"), 2000
             ),
+            doc_watch_enabled=_parse_bool(
+                get("doc_watch", "enabled", "false"), False
+            ),
+            doc_watch_path=get("doc_watch", "path", "").strip(),
+            doc_watch_interval_ms=_parse_int(
+                get("doc_watch", "interval_ms", "2000"), 2000
+            ),
+            doc_watch_stale_warn_minutes=_parse_int(
+                get("doc_watch", "stale_warn_minutes", "10"), 10
+            ),
+            wps_backup_enabled=_parse_bool(
+                get("doc_watch", "wps_backup_enabled", "false"), False
+            ),
+            wps_native_enabled=_parse_bool(
+                get("doc_watch", "wps_native_enabled", "false"), False
+            ),
             save_txt=_parse_bool(get("storage", "save_txt", "true"), True),
             save_docx=_parse_bool(get("storage", "save_docx", "true"), True),
             save_json=_parse_bool(get("storage", "save_json", "true"), True),
@@ -328,6 +363,25 @@ class AppConfig:
                 self.issues,
             )
         )
+        self.doc_watch_interval_ms = int(
+            _clamp(
+                self.doc_watch_interval_ms,
+                DOC_WATCH_INTERVAL_MIN_MS,
+                DOC_WATCH_INTERVAL_MAX_MS,
+                "文件监视轮询间隔",
+                self.issues,
+            )
+        )
+        self.doc_watch_stale_warn_minutes = int(
+            _clamp(
+                self.doc_watch_stale_warn_minutes,
+                DOC_WATCH_STALE_MIN_MINUTES,
+                DOC_WATCH_STALE_MAX_MINUTES,
+                "文件监视超时提醒",
+                self.issues,
+            )
+        )
+        self.doc_watch_path = self._validate_doc_watch_path(self.doc_watch_path)
         self.max_backups = int(
             _clamp(self.max_backups, 1, 5000, "最大备份数", self.issues)
         )
@@ -379,6 +433,33 @@ class AppConfig:
             )
         return self.issues[before:]
 
+    def _validate_doc_watch_path(self, value: str) -> str:
+        """校验文件监视路径；不合法时清空并记录问题。
+
+        路径不存在是允许的（用户可能稍后才打开/恢复文件），但扩展名、
+        ~$ 临时文件和数据目录回环必须在配置层就拦住。
+        """
+        text = str(value or "").strip()
+        if not text:
+            return ""
+        candidate = Path(text).expanduser()
+        if not candidate.is_absolute():
+            # 与 data_dir 一致：相对路径相对于 config.ini 所在目录。
+            candidate = self.config_path.parent / candidate
+        try:
+            resolved = candidate.resolve()
+        except OSError:
+            resolved = candidate.absolute()
+        error = validate_docx_watch_path(
+            resolved,
+            forbidden_dir=self.resolved_data_dir,
+            allow_wps=self.wps_native_enabled,
+        )
+        if error:
+            self.issues.append(f"{error}（文件监视路径已清空）")
+            return ""
+        return str(resolved)
+
     # ------------------------------------------------------------------
     # 保存
     # ------------------------------------------------------------------
@@ -424,6 +505,22 @@ class AppConfig:
             f"enabled = {boolean(self.word_sync_enabled)}",
             "# Word COM 轮询间隔（毫秒），范围 500~10000，建议 1000~5000。",
             f"poll_interval_ms = {value(self.word_sync_poll_ms)}",
+            "",
+            "[doc_watch]",
+            "# 监视一个已打开的 .docx（WPS/Word 均可），只读取磁盘文件，不调用 COM。",
+            "# 文件未保存时磁盘不变，因此同步延迟约等于“用户保存间隔 + 轮询间隔”。",
+            f"enabled = {boolean(self.doc_watch_enabled)}",
+            "# 要监视的 .docx 绝对路径；留空表示未选择。",
+            f"path = {value(self.doc_watch_path)}",
+            "# 文件变化轮询间隔（毫秒），范围 500~10000。",
+            f"interval_ms = {value(self.doc_watch_interval_ms)}",
+            "# 超过多少分钟没有保存时提示用户在 WPS 中 Ctrl+S，范围 1~1440。",
+            f"stale_warn_minutes = {value(self.doc_watch_stale_warn_minutes)}",
+            "# 实验：读取 WPS 本地备份快照（默认关闭，失败静默）。",
+            "# 依赖 WPS 定时备份，间隔不固定，可能不可用；仅当 enabled=true 且 path 非空时生效。",
+            f"wps_backup_enabled = {boolean(self.wps_backup_enabled)}",
+            "# 实验：允许把 WPS 原生 .wps 文件作为主监视目标（格式不保证）。",
+            f"wps_native_enabled = {boolean(self.wps_native_enabled)}",
             "",
             "[storage]",
             "# 自动保存的三种格式。json 同时记录元数据、章节和当前版本号。",

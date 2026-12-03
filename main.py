@@ -108,6 +108,51 @@ def _run_self_test() -> int:
             raise RuntimeError("DOCX 读回内容不匹配")
         return f"python-docx/lxml ok; {len(data)} bytes"
 
+    def check_doc_watch() -> str:
+        from paper_assistant.docx_text import read_text_from_bytes
+        from paper_assistant.docx_watch import (
+            DocxWatchMonitor,
+            find_open_docx,
+            validate_docx_watch_path,
+        )
+        from paper_assistant.wps_backup import (
+            WpsBackupWatcher,
+            parse_backup_filename,
+        )
+
+        data = build_docx_bytes("文件监视自检。")
+        if "文件监视自检" not in read_text_from_bytes(data):
+            raise RuntimeError("docx_text 读回内容不匹配")
+        if not callable(getattr(DocxWatchMonitor, "poll_once", None)):
+            raise RuntimeError("DocxWatchMonitor 未正确打包")
+        if not callable(getattr(WpsBackupWatcher, "poll_once", None)):
+            raise RuntimeError("WpsBackupWatcher 未正确打包")
+        parsed = parse_backup_filename(
+            "自检.docx." + "A" * 32 + ".20261203100000000.wps"
+        )
+        if parsed is None:
+            raise RuntimeError("WPS 备份文件名解析失败")
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = _Path(temp_dir)
+            target = root / "自检文档.docx"
+            target.write_bytes(data)
+            lock = root / ("~$" + target.name[2:])
+            lock.write_bytes(b"")
+            if find_open_docx([root]) != target:
+                raise RuntimeError("~$ 锁文件检测失败")
+
+            wps = root / "自检文档.wps"
+            wps.write_bytes(data)
+            if validate_docx_watch_path(wps, allow_wps=False) == "":
+                raise RuntimeError(".wps 在未开启实验支持时不应通过校验")
+            if validate_docx_watch_path(wps, allow_wps=True):
+                raise RuntimeError(".wps 实验支持校验失败")
+            if "文件监视自检" not in read_text_from_bytes(wps.read_bytes()):
+                raise RuntimeError(".wps zip 读取失败")
+
+        return "docx_text/docx_watch/wps_backup/锁文件检测 ok"
+
     def check_crypto() -> str:
         cipher = LocalCipher(True, "self-test-passphrase")
         encrypted = cipher.encrypt_text("论文加密自检")
@@ -130,7 +175,7 @@ def _run_self_test() -> int:
     def check_anthropic() -> str:
         import anthropic
 
-        anthropic.Anthropic(api_key="sk-ant-self-test")
+        anthropic.Anthropic(api_key="self-test-key")
         version = importlib.metadata.version("anthropic")
         return f"anthropic {version} ok"
 
@@ -205,6 +250,7 @@ def _run_self_test() -> int:
 
     run_check("tkinter", check_tkinter)
     run_check("docx", check_docx)
+    run_check("doc_watch", check_doc_watch)
     run_check("cryptography", check_crypto)
     run_check("pywin32", check_pywin32)
     run_check("anthropic", check_anthropic)

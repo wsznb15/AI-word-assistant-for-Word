@@ -1,8 +1,38 @@
 # 论文实时写作助手
 
-一个面向 Microsoft Word 工作流的本地论文写作辅助工具。程序可以直接在后台读取你正在编辑的 Word 文档，实时镜像到本地并保存版本；也支持复制 Word 文本后通过剪贴板采集。还可以调用大模型完成续写、润色、改写、降重、扩写、精简等任务。
+一个面向 Microsoft Word / WPS 工作流的本地论文写作辅助工具。程序可以直接在后台读取你正在编辑的 Word 文档，或只读监视 WPS/Word 打开的 docx 文件，实时镜像到本地并保存版本；也支持复制文本后通过剪贴板采集。还可以调用大模型完成续写、润色、改写、降重、扩写、精简等任务。
 
 界面使用 Python 自带的 **tkinter**，不依赖 Electron、PyQt 等重型框架；论文默认只保存在本机。
+
+---
+
+## v1.2.2 更新
+
+- 工具栏改为两行：第一行放文件/文档操作（WPS 监视、保存、导入、读取 Word、导出），第二行放剪贴板、Word 后台同步开关与状态；最小窗口宽度下所有按钮都可见。自动保存间隔仍在右侧面板顶部。
+
+---
+
+## v1.2.1 更新
+
+- 工具栏不再显示“自动保存”下拉框；改到右侧面板顶部、“设置”标签页上方，与设置入口同侧。
+
+---
+
+## v1.2 更新
+
+- **WPS 入口重做**：工具栏最左侧新增“监视 WPS/Word 文件…”和“监视当前 WPS 文档”；旧的 Word 按钮明确标注“仅 Microsoft Word”，Word COM 失败时会提示改用文件监视。
+- **一键监视 WPS 当前文档**：扫描 `~$` 锁文件，自动找到 WPS/Word 正在编辑的 `.docx` 并开始监视，不需要手动找路径。
+- **实验性 `.wps` 原生文件支持**：设置页勾选“允许监视 .wps 原生文件（实验）”后，可尝试监视 `.wps`；若为 WPS 二进制/加密格式会明确提示另存为 `.docx`。
+- **诊断日志**：记录文件选择、路径拒绝原因、启动/停止、目标路径和自动检测结果，便于定位“为什么没生效”。
+- 文件监视启动时明确提示：在 WPS 中修改后需按 **Ctrl+S**；未保存内容不会同步。
+
+---
+
+## v1.1 更新
+
+- 新增 **docx 文件监视**：选择任意 `.docx`（WPS/Word 均可），只读轮询磁盘保存变化并镜像到编辑区；不调用 COM，不启动/修改 Office。
+- 新增 **实验性 WPS 备份快照读取**：默认关闭；开启后可在文件监视基础上读取 WPS 本地草稿，状态栏以“草稿：hh:mm”区分。依赖 WPS 定时备份，间隔不固定，可能不可用。
+- 文件监视在覆盖前自动留版本，恢复快照独立存放在 `data/file_watch/latest.json`；Word 后台同步锁定时文件监视让位，解除后补镜像。
 
 ---
 
@@ -10,8 +40,12 @@
 
 | 功能 | 说明 |
 |---|---|
-| 实时保存 | 检测编辑区变化，按配置间隔自动保存；工具栏下拉框可直接选择 5/10/20/30/60 秒，设置页另有 5 秒、10 秒快捷选项；剪贴板导入、AI 应用后会立即保存 |
+| 实时保存 | 检测编辑区变化，按配置间隔自动保存；右侧面板顶部的下拉框可直接选择 5/10/20/30/60 秒，设置页另有 5 秒、10 秒快捷选项；剪贴板导入、AI 应用后会立即保存 |
 | Word 后台同步 | 通过 Word COM 定时读取当前文档并实时镜像；最小化后继续，关闭程序停止；首次锁定文档，可手动重新锁定 |
+| 文件监视（WPS/任意 docx） | 工具栏最左侧“监视 WPS/Word 文件…”：选择任意 `.docx`，只读轮询磁盘保存变化并镜像；不调用 COM，可与 Word 同步共存；覆盖前自动留版本，恢复快照在 `data/file_watch/latest.json` |
+| WPS 一键监视 | “监视当前 WPS 文档”：扫描 `~$` 锁文件，自动找到正在编辑的 docx 并开始监视 |
+| .wps 原生文件（实验） | 设置页可开启；仅对可解析的 `.wps` 生效，二进制/加密格式会提示另存为 `.docx` |
+| WPS 草稿（实验） | 可选读取 WPS 本地备份快照，状态栏显示“草稿：hh:mm”；默认关闭，依赖 WPS 定时备份，间隔不固定，可能不可用 |
 | 快速恢复快照 | Word 每次变化都写入 `data/word_sync/latest.json`（可加密），异常退出后可载入 |
 | 多格式输出 | `current.txt`、`current.docx`、`current.json`，JSON 记录时间戳、章节、哈希和版本号 |
 | 增量记录 | 每次变化额外写入带上下文的 unified diff（`data/increments/`），用于审计与追溯 |
@@ -64,6 +98,9 @@ AAAB/
 │  ├─ clipboard.py            # 剪贴板轮询与去重
 │  ├─ word.py                 # pywin32/COM 手动读取当前 Word 文档
 │  ├─ word_sync.py            # Word 后台锁定、轮询、状态与快照
+│  ├─ docx_text.py            # DOCX 字节/文件纯文本提取（python-docx + XML 回退）
+│  ├─ docx_watch.py           # docx 文件监视：stat 门控、哈希去重、暂停/恢复
+│  ├─ wps_backup.py           # 实验：WPS 本地备份快照读取（只读、失败静默）
 │  ├─ ai.py                   # Anthropic / OpenAI 兼容接口与 8 种提示词
 │  └─ gui.py                  # tkinter 主界面和业务编排
 ├─ tests/                     # 离线单元/集成测试
@@ -71,6 +108,8 @@ AAAB/
 │  ├─ test_config.py
 │  ├─ test_storage_versions.py
 │  ├─ test_word_sync.py
+│  ├─ test_docx_watch.py
+│  ├─ test_wps_backup.py
 │  └─ test_ai.py
 └─ data/                      # 首次运行后自动创建，不提交到 Git
 ```
@@ -87,6 +126,8 @@ data/
 ├─ increments/               # 每次变化的 diff 记录
 ├─ word_sync/
 │  └─ latest.json            # Word 后台实时恢复快照（可加密）
+├─ file_watch/
+│  └─ latest.json            # docx 文件监视恢复快照（可加密）
 ├─ backups/                  # 按时间戳滚动的 TXT 备份
 └─ logs/
    ├─ app.log                # 运行、保存、版本、剪贴板、Word、AI 调用日志
@@ -106,7 +147,7 @@ data/
 ### 3.2 安装依赖
 
 ```bash
-cd C:\Users\<用户名>\Desktop\AAAB
+cd <项目所在目录>
 python -m venv .venv
 .venv\Scripts\activate
 python -m pip install -U pip
@@ -143,7 +184,7 @@ python -m pip install -r requirements.txt
 桌面已创建快捷方式：
 
 ```text
-C:\Users\<用户名>\Desktop\论文实时写作助手.lnk
+<桌面>\论文实时写作助手.lnk
 ```
 
 双击即可启动，不显示命令行窗口。快捷方式使用项目内的 `.venv` 虚拟环境，
@@ -152,7 +193,7 @@ C:\Users\<用户名>\Desktop\论文实时写作助手.lnk
 如果移动了项目文件夹、重建了虚拟环境，或误删快捷方式，可重新生成：
 
 ```powershell
-cd C:\Users\<用户名>\Desktop\AAAB
+cd <项目所在目录>
 .venv\Scripts\python.exe create_shortcut.py
 ```
 
@@ -160,7 +201,7 @@ cd C:\Users\<用户名>\Desktop\AAAB
 `start_paper_assistant.bat`，或在命令行运行：
 
 ```bash
-cd C:\Users\<用户名>\Desktop\AAAB
+cd <项目所在目录>
 .venv\Scripts\python.exe main.py
 ```
 
@@ -212,7 +253,7 @@ pywin32、Anthropic SDK、requests、Word 后台同步模块、保存/版本读�
 2. 默认开启的“后台同步 Word”会自动锁定当前 Word 文档，把正文实时镜像到左侧编辑区。
 3. 可以最小化助手，继续在 Word 中写作；内容、恢复快照和版本会继续保存。
 4. 使用 AI 后，按需要把结果复制回 Word；完整使用说明见第 5 节。
-5. 程序会按“自动保存间隔”生成版本；可在工具栏“自动保存”下拉框中直接调整间隔，
+5. 程序会按“自动保存间隔”生成版本；可在右侧面板顶部的“自动保存”下拉框中直接调整间隔，
    底部状态栏显示保存状态。
 6. 需要找回旧内容时，打开右侧“版本历史”页，选中版本并回退。
 
@@ -227,6 +268,19 @@ pywin32、Anthropic SDK、requests、Word 后台同步模块、保存/版本读�
 ---
 
 ## 5. Word 端怎么配合使用
+
+### 5.0 WPS 用户（推荐）
+
+WPS 不支持本程序的 Word COM 后台同步，请使用文件监视：
+
+1. 用 WPS 打开目标 **.docx**（WPS 原生 `.wps` 需在设置页开启实验支持）。
+2. 在程序工具栏**最左侧**点“**监视当前 WPS 文档**”，程序会自动从 `~$` 锁文件找到当前打开的 docx；也可以点“监视 WPS/Word 文件…”手动选择。
+3. 在 WPS 中正常修改，然后按 **Ctrl+S**。约 2 秒内左侧编辑区会镜像新内容并保存版本。
+4. 不保存时磁盘文件不变，程序看不到未保存的输入；这是磁盘文件监视的固有限制。
+5. 若在设置页开启“读取 WPS 备份快照（实验）”，状态栏可能出现“草稿：hh:mm”，用于补充未保存草稿；间隔由 WPS 决定，不保证可用。
+6. 不要点“读取 Word（仅 Microsoft Word）”；它只支持 Microsoft Word 的 COM。
+
+> 常见误区：关闭“后台同步 Word”后，工具栏只剩“读取 Word（仅 Microsoft Word）”，它对 WPS 无效。WPS 请始终用左侧的文件监视入口。
 
 ### 5.1 首选：Word 后台实时保存（无需插件）
 
@@ -339,7 +393,7 @@ Windows 可能锁定它，导致后续 DOCX 自动保存失败。此时 TXT/JSON
 ```ini
 [ai]
 provider = anthropic
-api_key = sk-ant-你的密钥
+api_key = 你的 Anthropic API Key
 base_url =
 model = claude-opus-5-5
 fallback_model = claude-opus-4-8
@@ -364,7 +418,7 @@ pip install anthropic
 - API Key 也可以不放配置文件，而设置环境变量：
 
   ```powershell
-  $env:ANTHROPIC_API_KEY = "sk-ant-..."
+  $env:ANTHROPIC_API_KEY = "你的 Anthropic API Key"
   python main.py
   ```
 
@@ -520,7 +574,7 @@ config.ini 的 api_key > PAPER_ASSISTANT_API_KEY > OPENAI_API_KEY
 如果文件中能检测到加密内容但当前口令不一致，程序会给出提示而不是覆盖数据。
 
 > 自动保存间隔内可以多次输入，但不会每敲一个键就生成一个版本，
-> 而是在每次检测到变化的保存点生成快照。工具栏“自动保存”下拉框可直接选择
+> 而是在每次检测到变化的保存点生成快照。右侧面板顶部的“自动保存”下拉框可直接选择
 > **5 秒 / 10 秒 / 20 秒 / 30 秒 / 60 秒**；设置页另有 **5 秒** 和 **10 秒**
 > 快捷按钮，也可以自行输入 5~3600 秒；间隔越短，版本和备份增长越快。
 
@@ -533,7 +587,7 @@ config.ini 的 api_key > PAPER_ASSISTANT_API_KEY > OPENAI_API_KEY
 | 段 | 键 | 说明 |
 |---|---|---|
 | `[app]` | `data_dir` | 数据目录；相对路径相对于 `config.ini` |
-| | `autosave_interval` | 自动保存间隔，秒，范围 5~3600；工具栏下拉框可选 5/10/20/30/60 秒，设置页另有 5 秒、10 秒快捷按钮 |
+| | `autosave_interval` | 自动保存间隔，秒，范围 5~3600；右侧面板顶部下拉框可选 5/10/20/30/60 秒，设置页另有 5 秒、10 秒快捷按钮 |
 | | `max_versions` | 最多保留版本数 |
 | `[clipboard]` | `enabled` | 启动时是否监听剪贴板 |
 | | `mode` | `auto` / `append` / `replace` / `ask` |

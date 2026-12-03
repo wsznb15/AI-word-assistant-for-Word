@@ -199,6 +199,9 @@ class StorageManager:
         self.increment_dir = self.data_dir / "increments"
         self.word_sync_dir = self.data_dir / "word_sync"
         self.word_sync_recovery_path = self.word_sync_dir / "latest.json"
+        # 文件监视（WPS/任意 docx）使用独立目录，避免与 Word COM 快照互相覆盖。
+        self.file_watch_dir = self.data_dir / "file_watch"
+        self.file_watch_recovery_path = self.file_watch_dir / "latest.json"
         self.current_txt = self.data_dir / "current.txt"
         self.current_json = self.data_dir / "current.json"
         self.current_docx = self.data_dir / "current.docx"
@@ -207,6 +210,7 @@ class StorageManager:
             ensure_dir(self.backup_dir)
             ensure_dir(self.increment_dir)
             ensure_dir(self.word_sync_dir)
+            ensure_dir(self.file_watch_dir)
             ensure_dir(self.data_dir / "logs")
         except OSError as exc:
             raise StorageError(f"无法创建数据目录：{self.data_dir}（{exc}）") from exc
@@ -506,6 +510,62 @@ class StorageManager:
             raise
         except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
             raise StorageError(f"Word 恢复快照读取失败：{exc}") from exc
+
+    # ------------------------------------------------------------------
+    # 文件监视的快速恢复快照
+    # ------------------------------------------------------------------
+    def save_file_watch_recovery(
+        self,
+        text: str,
+        *,
+        document_key: str,
+        document_name: str,
+        captured_at: str = "",
+        source: str = "doc_watch",
+        path: str = "",
+    ) -> Path:
+        """保存最近一次文件监视的完整快照。
+
+        与 Word 同步快照分开存放：``data/file_watch/latest.json``。
+        文件监视每次检测到保存都会更新它，但不直接触发版本或备份；
+        正式 current/版本由 GUI 的 save_document() 流程负责。
+        """
+        text = normalize_newlines(text or "")
+        payload = {
+            "schema_version": 1,
+            "source": source,
+            "document_key": document_key,
+            "document_name": document_name,
+            "path": path,
+            "captured_at": captured_at or now_iso(),
+            "saved_at": now_iso(),
+            "timestamp": time.time(),
+            "char_count": len(text),
+            "sha256": sha256_text(text),
+            "text": text,
+        }
+        raw = json.dumps(payload, ensure_ascii=False, indent=2).encode("utf-8")
+        data = self.cipher.encrypt_bytes(raw) if self.cipher.enabled else raw
+        atomic_write_bytes(self.file_watch_recovery_path, data)
+        return self.file_watch_recovery_path
+
+    def load_file_watch_recovery(self) -> dict[str, Any] | None:
+        """读取最近一次文件监视恢复快照；文件不存在返回 None。"""
+        if not self.file_watch_recovery_path.exists():
+            return None
+        try:
+            raw = self.file_watch_recovery_path.read_bytes()
+            decoded = self.cipher.decrypt_bytes(raw).decode("utf-8")
+            payload = json.loads(decoded)
+            if not isinstance(payload, dict) or not isinstance(
+                payload.get("text"), str
+            ):
+                raise ValueError("恢复快照缺少 text 字段")
+            return payload
+        except CipherError:
+            raise
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+            raise StorageError(f"文件监视恢复快照读取失败：{exc}") from exc
 
     # ------------------------------------------------------------------
     # 读取
