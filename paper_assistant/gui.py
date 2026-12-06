@@ -1,10 +1,10 @@
 """tkinter 图形界面。
 
 界面布局：
-- 顶部：两行工具栏（第一行文件操作，第二行剪贴板/Word 开关与状态）；
-- 左侧：论文正文编辑区；
-- 右侧：自动保存间隔 + AI 辅助 / 版本历史 / 设置；
-- 底部：状态栏与自动保存状态。
+- 顶部：文件入口与来源栏，低频 Word 功能收纳到菜单；
+- 左侧：正文编辑卡片；右侧：AI 辅助 / 版本历史；
+- 设置使用独立窗口，小窗口可切换正文和辅助面板；
+- 底部：助手稿保存、剪贴板和文件采集状态。
 
 线程模型：
 - tkinter 只能在主线程操作，因此所有网络请求（AI）和 Word COM 读取
@@ -55,6 +55,7 @@ from .docx_watch import (
 from .wps_backup import WpsBackupSnapshot, WpsBackupWatcher
 from .logging_setup import setup_logging
 from .paths import resource_path
+from .ui_theme import COLORS, configure_workspace_theme
 from .sections import detect_sections, section_at_line, section_names
 from .storage import (
     DocxDependencyError,
@@ -188,6 +189,11 @@ class PaperAssistantApp:
         self._section_after_id: str | None = None
         self._queue_after_id: str | None = None
         self._preview_after_id: str | None = None
+        self._layout_after_id: str | None = None
+        self._compact_layout: bool | None = None
+        self._compact_page = "editor"
+        self._editor_details_open = False
+        self._last_status_message = ""
         self.ai_running = False
         self.word_reading = False
         self.last_ai_result: AIResult | None = None
@@ -242,8 +248,7 @@ class PaperAssistantApp:
             )
         else:
             self._set_status(
-                "就绪。WPS 用户请点左侧“监视 WPS/Word 文件…”或"
-                "“监视当前 WPS 文档”；修改后按 Ctrl+S 同步。",
+                "就绪。请从“选择来源”选择 WPS 文件；在 WPS 中保存后读取。",
                 "info",
             )
 
@@ -254,605 +259,567 @@ class PaperAssistantApp:
     # 界面构建
     # ==================================================================
     def _build_styles(self) -> None:
-        """统一 UI 字体与状态颜色。"""
-        self.ui_font = ("Microsoft YaHei UI", 10)
-        self.editor_font = ("宋体", 12)
-        self.root.option_add("*Font", self.ui_font)
-        style = ttk.Style(self.root)
-        # Windows 下 vista 主题更接近原生；其他平台回退到 clam。
-        if "vista" in style.theme_names():
-            style.theme_use("vista")
-        else:
-            try:
-                style.theme_use("clam")
-            except tk.TclError:
-                pass
-
-        style.configure("TButton", padding=(9, 5))
-        style.configure("Accent.TButton", font=("Microsoft YaHei UI", 10, "bold"))
-        style.configure("Title.TLabel", font=("Microsoft YaHei UI", 17, "bold"))
-        style.configure("Subtitle.TLabel", foreground="#64748b")
-        style.configure("Muted.TLabel", foreground="#64748b")
-        style.configure("Info.TLabel", foreground="#334155")
-        style.configure("Success.TLabel", foreground="#047857")
-        style.configure("Warning.TLabel", foreground="#b45309")
-        style.configure("Danger.TLabel", foreground="#b91c1c")
-        style.configure("Badge.TLabel", foreground="#1d4ed8")
-        style.configure("Treeview", rowheight=25)
-
-        self.root.title(f"{self.config.app_name} v{__version__}")
-        # 使用项目自带图标作为窗口/任务栏图标；源码和 exe 打包后都适用。
+        """Apply the shared light workspace theme, respecting Tk's DPI scale."""
+        self.theme = configure_workspace_theme(self.root)
+        self.ui_font = self.theme.ui
+        self.editor_font = self.theme.body
+        px = self.theme.px
+        self.root.title(f"{self.config.app_name} v{__version__} · 写作工作台")
         try:
             icon_path = resource_path("assets", "paper_assistant.ico")
             if icon_path.exists():
                 self.root.iconbitmap(default=str(icon_path))
         except tk.TclError:
             pass
-
-        # 根据屏幕尺寸自适应，避免在 1366×768 笔记本上窗口底部超出屏幕。
-        width, height = 1300, 840
-        try:
-            screen_width = self.root.winfo_screenwidth()
-            screen_height = self.root.winfo_screenheight()
-            width = min(1300, max(1000, screen_width - 80))
-            height = min(840, max(640, screen_height - 100))
-            self.root.minsize(min(1080, width), min(650, height))
-            x = max(0, (screen_width - width) // 2)
-            y = max(0, (screen_height - height) // 2)
-            self.root.geometry(f"{width}x{height}+{x}+{y}")
-        except tk.TclError:
-            self.root.minsize(1000, 640)
-            self.root.geometry("1300x840")
+        screen_w = self.root.winfo_screenwidth()
+        screen_h = self.root.winfo_screenheight()
+        width = min(px(1440), max(600, screen_w - px(64)))
+        height = min(px(900), max(480, screen_h - px(64)))
+        self.root.minsize(min(px(720), width), min(px(580), height))
+        self.root.geometry(
+            f"{width}x{height}+{max(0, (screen_w-width)//2)}"
+            f"+{max(0, (screen_h-height)//2)}"
+        )
 
     def _build_ui(self) -> None:
-        """搭建全部控件。"""
-        # ---------------- 顶部标题 ----------------
-        header = ttk.Frame(self.root, padding=(14, 10, 14, 6))
+        """Compact file header, source context, two reading cards and status."""
+        px = self.theme.px
+        self.clipboard_enabled_var = tk.BooleanVar(value=self.config.clipboard_enabled)
+        self.word_sync_enabled_var = tk.BooleanVar(value=self.config.word_sync_enabled)
+
+        header = ttk.Frame(self.root, padding=(px(18), px(9)))
         header.pack(fill=tk.X)
-        title_box = ttk.Frame(header)
-        title_box.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        ttk.Label(title_box, text=__app_name__, style="Title.TLabel").pack(
-            side=tk.LEFT
-        )
-        ttk.Label(
-            title_box,
-            text="本地保存 · 剪贴板协同 · AI 辅助",
-            style="Subtitle.TLabel",
-        ).pack(side=tk.LEFT, padx=(12, 0), pady=(7, 0))
+        header.columnconfigure(1, weight=1)
+        ttk.Label(header, text="文", style="Badge.TLabel", font=self.theme.heading).grid(
+            row=0, column=0, padx=(0, px(10)))
+        brand = ttk.Frame(header)
+        brand.grid(row=0, column=1, sticky="w")
+        ttk.Label(brand, text=__app_name__, style="Title.TLabel").pack(side=tk.LEFT)
+        self.header_subtitle = ttk.Label(brand, text="本地写作工作台", style="Muted.TLabel")
+        self.header_subtitle.pack(side=tk.LEFT, padx=(px(16), 0))
+        actions = ttk.Frame(header)
+        actions.grid(row=0, column=2, sticky="e")
+        ttk.Button(actions, text="导入", command=self._import_file,
+                   style="Quiet.TButton").pack(side=tk.LEFT, padx=px(3))
+        ttk.Button(actions, text="导出", command=self._export_copy,
+                   style="Quiet.TButton").pack(side=tk.LEFT, padx=px(3))
+        more = ttk.Menubutton(actions, text="更多")
+        more.pack(side=tk.LEFT, padx=px(6))
+        self.more_menu = tk.Menu(more, tearoff=False)
+        more.configure(menu=self.more_menu)
+        self.more_menu.add_checkbutton(
+            label="监听剪贴板", variable=self.clipboard_enabled_var,
+            command=self._on_clipboard_toggle)
+        self.word_menu = tk.Menu(self.more_menu, tearoff=False)
+        self.word_menu.add_checkbutton(
+            label="Word 后台同步（仅 Microsoft Word）",
+            variable=self.word_sync_enabled_var, command=self._on_word_sync_toggle)
+        self.word_menu.add_command(label="读取 / 重新锁定 Word", command=self._on_word_toolbar_action)
+        self.more_menu.add_cascade(label="Microsoft Word", menu=self.word_menu)
+        self.more_menu.add_separator()
+        self.more_menu.add_command(label="打开数据目录", command=self._open_data_dir)
+        self.more_menu.add_command(label="打开版本目录", command=self._open_versions_dir)
+        ttk.Button(actions, text="设置", command=self._open_settings).pack(side=tk.LEFT, padx=(px(4), 0))
+        ttk.Separator(self.root).pack(fill=tk.X)
 
-        security_text = "🔒 加密：" + self.cipher.describe()
-        self.security_label = ttk.Label(
-            header,
-            text=security_text,
-            style="Badge.TLabel" if self.cipher.enabled else "Muted.TLabel",
-        )
-        self.security_label.pack(side=tk.RIGHT, padx=(8, 0))
-
-        # ---------------- 工具栏（两行，避免窄窗口裁切按钮） ----------------
-        toolbar = ttk.Frame(self.root, padding=(14, 3, 14, 8))
-        toolbar.pack(fill=tk.X)
-
-        # 第一行：文件与文档操作。
-        file_row = ttk.Frame(toolbar)
-        file_row.pack(fill=tk.X)
-
-        # WPS/文件监视入口放在最左侧，避免被旧 Word COM 按钮误导或被挤到屏幕外。
+        source = ttk.Frame(self.root, padding=(px(18), px(10)))
+        source.pack(fill=tk.X)
+        source.columnconfigure(0, weight=1)
+        self.source_name_var = tk.StringVar(value="未选择来源文件")
+        self.source_name_label = ttk.Label(source, textvariable=self.source_name_var,
+                                           style="Subheading.TLabel", anchor="w")
+        self.source_name_label.grid(row=0, column=0, sticky="ew")
+        self.source_hint_var = tk.StringVar(value="选择本地文档，保存后读取；也可直接编辑助手稿。")
+        self.source_hint_label = ttk.Label(source, textvariable=self.source_hint_var,
+                                           style="Small.TLabel", anchor="w")
+        self.source_hint_label.grid(row=1, column=0, sticky="ew", pady=(px(5), 0))
+        source_actions = ttk.Frame(source)
+        source_actions.grid(row=0, column=1, rowspan=2, sticky="e", padx=(px(12), 0))
+        self.source_picker = ttk.Menubutton(source_actions, text="选择来源")
+        self.source_picker.pack(side=tk.LEFT, padx=(0, px(8)))
+        source_menu = tk.Menu(self.source_picker, tearoff=False)
+        source_menu.add_command(label="选择 WPS / Word 文件…", command=self._choose_docx_watch_file)
+        source_menu.add_command(label="尝试识别 WPS 文档…", command=self._on_docx_watch_detect)
+        source_menu.add_separator()
+        source_menu.add_command(label="查看来源详情", command=self._show_source_details)
+        self.source_picker.configure(menu=source_menu)
+        # Retain the actual button: the watcher updates its text and state.
         self.docx_watch_button = ttk.Button(
-            file_row,
-            text="监视 WPS/Word 文件…",
-            command=self._on_docx_watch_toolbar_action,
-        )
-        self.docx_watch_button.pack(side=tk.LEFT, padx=(0, 6))
-        self.docx_watch_detect_button = ttk.Button(
-            file_row,
-            text="监视当前 WPS 文档",
-            command=self._on_docx_watch_detect,
-        )
-        self.docx_watch_detect_button.pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Separator(file_row, orient=tk.VERTICAL).pack(
-            side=tk.LEFT, fill=tk.Y, padx=8
-        )
+            source_actions, text="开始监视", command=self._on_docx_watch_toolbar_action)
+        self.docx_watch_button.pack(side=tk.LEFT, padx=(0, px(12)))
+        self.security_label = ttk.Label(
+            source_actions, text="存储：已加密" if self.cipher.enabled else "存储：未加密",
+            style="Small.TLabel")
+        self.security_label.pack(side=tk.LEFT, padx=(0, px(14)))
+        self.save_button = ttk.Button(source_actions, text="保存助手稿", command=self._on_manual_save)
+        self.save_button.pack(side=tk.LEFT)
 
-        self.save_button = ttk.Button(
-            file_row, text="手动保存 (Ctrl+S)", command=self._on_manual_save
-        )
-        self.save_button.pack(side=tk.LEFT, padx=(0, 6))
+        # ---------------- Word 协作（主界面常驻控制条） ----------------
+        word_strip = tk.Frame(source, background=COLORS["field"], highlightthickness=0)
+        word_strip.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(px(8), 0))
+        strip = tk.Frame(word_strip, background=COLORS["field"], padx=px(10), pady=px(8))
+        strip.pack(fill=tk.X)
+        strip.columnconfigure(5, weight=1)
+        tk.Frame(strip, background=COLORS["primary"], width=px(4)).grid(
+            row=0, column=0, rowspan=2, sticky="ns", padx=(0, px(10)))
+        tk.Label(strip, text="Word 协作", background=COLORS["field"],
+                 foreground=COLORS["text"], font=self.theme.bold).grid(
+            row=0, column=1, sticky="w")
+        self.word_scope_label = tk.Label(
+            strip, text="仅 Microsoft Word", background=COLORS["field"],
+            foreground=COLORS["muted"], font=self.theme.small)
+        self.word_scope_label.grid(row=0, column=2, sticky="w", padx=(px(8), px(12)))
+        self.word_sync_check = ttk.Checkbutton(
+            strip, text="后台同步 Word", variable=self.word_sync_enabled_var,
+            command=self._on_word_sync_toggle, style="Strip.TCheckbutton")
+        self.word_sync_check.grid(row=0, column=3, sticky="w", padx=(0, px(12)))
+        self.word_read_button = ttk.Button(
+            strip, text="读取当前 Word", command=lambda: self._read_word_document())
+        self.word_read_button.grid(row=0, column=4, sticky="w", padx=(0, px(8)))
+        self.word_lock_button = ttk.Button(
+            strip, text="重新锁定 Word", style="Accent.TButton",
+            command=lambda: self._lock_current_word_document())
+        self.word_lock_button.grid(row=0, column=5, sticky="w")
+        self.word_f5_label = tk.Label(
+            strip, text="F5", background=COLORS["field"],
+            foreground=COLORS["muted"], font=self.theme.small)
+        self.word_f5_label.grid(row=0, column=6, sticky="e", padx=(px(12), 0))
+        word_status_row = tk.Frame(strip, background=COLORS["field"])
+        word_status_row.grid(row=1, column=1, columnspan=6, sticky="ew", pady=(px(5), 0))
+        word_status_row.columnconfigure(2, weight=1)
+        self.word_status_dot = tk.Label(
+            word_status_row, text="●", background=COLORS["field"],
+            foreground=COLORS["muted"], font=self.theme.small)
+        self.word_status_dot.grid(row=0, column=0, sticky="w")
+        self.word_sync_status_var = tk.StringVar(value="未开启")
+        self.word_sync_status_label = tk.Label(
+            word_status_row, textvariable=self.word_sync_status_var,
+            background=COLORS["field"], foreground=COLORS["muted"],
+            font=self.theme.ui)
+        self.word_sync_status_label.grid(row=0, column=1, sticky="w", padx=(px(4), px(16)))
+        self.word_note_label = tk.Label(
+            word_status_row, text="只同步正文，不修改 Word 文件",
+            background=COLORS["field"], foreground=COLORS["muted"],
+            font=self.theme.small)
+        self.word_note_label.grid(row=0, column=2, sticky="w")
 
-        ttk.Button(
-            file_row, text="导入文件", command=self._import_file
-        ).pack(side=tk.LEFT, padx=(0, 6))
-
-        self.word_button = ttk.Button(
-            file_row,
-            text=(
-                "重新锁定 Word（仅 Microsoft Word）"
-                if self.config.word_sync_enabled
-                else "读取 Word（仅 Microsoft Word）"
-            ),
-            command=self._on_word_toolbar_action,
-        )
-        self.word_button.pack(side=tk.LEFT, padx=(0, 6))
-
-        ttk.Button(
-            file_row, text="导出副本", command=self._export_copy
-        ).pack(side=tk.LEFT, padx=(0, 6))
-
-        # 第二行：开关与运行状态。
-        toggle_row = ttk.Frame(toolbar)
-        toggle_row.pack(fill=tk.X, pady=(6, 0))
-
-        self.clipboard_enabled_var = tk.BooleanVar(
-            value=self.config.clipboard_enabled
-        )
-        ttk.Checkbutton(
-            toggle_row,
-            text="监听剪贴板",
-            variable=self.clipboard_enabled_var,
-            command=self._on_clipboard_toggle,
-        ).pack(side=tk.LEFT)
-
-        ttk.Separator(toggle_row, orient=tk.VERTICAL).pack(
-            side=tk.LEFT, fill=tk.Y, padx=8
-        )
-        self.word_sync_enabled_var = tk.BooleanVar(
-            value=self.config.word_sync_enabled
-        )
-        ttk.Checkbutton(
-            toggle_row,
-            text="后台同步 Word（仅 Microsoft Word）",
-            variable=self.word_sync_enabled_var,
-            command=self._on_word_sync_toggle,
-        ).pack(side=tk.LEFT)
-        self.word_sync_status_var = tk.StringVar(value="Word：关闭")
-        self.word_sync_status_label = ttk.Label(
-            toggle_row,
-            textvariable=self.word_sync_status_var,
-            style="Muted.TLabel",
-        )
-        self.word_sync_status_label.pack(side=tk.LEFT, padx=(8, 0))
-
-        # ---------------- 状态栏 ----------------
-        # 先给状态栏预留底部空间，再让主区域占用剩余空间。否则当窗口高度
-        # 接近最小尺寸时，pack 可能把最后加入的状态栏挤出可视区域。
-        status_bar = ttk.Frame(self.root, padding=(14, 6))
-        status_bar.pack(side=tk.BOTTOM, fill=tk.X)
-        ttk.Separator(self.root, orient=tk.HORIZONTAL).pack(
-            side=tk.BOTTOM, fill=tk.X
-        )
-        self.status_var = tk.StringVar(value="")
-        self.status_label = ttk.Label(
-            status_bar,
-            textvariable=self.status_var,
-            style="Info.TLabel",
-            anchor="w",
-        )
-        self.status_label.pack(side=tk.LEFT, fill=tk.X, expand=True)
-        self.save_state_var = tk.StringVar(value="")
-        self.save_state_label = ttk.Label(
-            status_bar, textvariable=self.save_state_var, style="Muted.TLabel"
-        )
-        self.save_state_label.pack(side=tk.RIGHT, padx=(12, 0))
-
-        self.docx_watch_status_var = tk.StringVar(value="")
-        self.docx_watch_status_label = ttk.Label(
-            status_bar,
-            textvariable=self.docx_watch_status_var,
-            style="Muted.TLabel",
-        )
-        self.docx_watch_status_label.pack(side=tk.RIGHT, padx=(12, 0))
-
+        # ---------------- 文件监视状态 ----------------
+        source_states = ttk.Frame(source)
+        source_states.grid(row=4, column=0, columnspan=2, sticky="ew", pady=(px(6), 0))
+        source_states.columnconfigure(0, weight=1)
+        self.docx_watch_status_var = tk.StringVar(value="文件监视：未启用")
+        self.docx_watch_status_label = ttk.Label(source_states, textvariable=self.docx_watch_status_var,
+                                                 style="Muted.TLabel", anchor="w")
+        self.docx_watch_status_label.grid(row=0, column=0, sticky="ew")
         self.wps_backup_status_var = tk.StringVar(value="")
-        self.wps_backup_status_label = ttk.Label(
-            status_bar,
-            textvariable=self.wps_backup_status_var,
-            style="Muted.TLabel",
-        )
-        self.wps_backup_status_label.pack(side=tk.RIGHT, padx=(12, 0))
+        self.wps_backup_status_label = ttk.Label(source_states, textvariable=self.wps_backup_status_var,
+                                                 style="Warning.TLabel")
+        self.wps_backup_status_label.grid(row=0, column=1, padx=(px(12), 0))
 
-        # ---------------- 主区域 ----------------
-        paned = ttk.Panedwindow(self.root, orient=tk.HORIZONTAL)
-        paned.pack(fill=tk.BOTH, expand=True, padx=14, pady=(0, 8))
+        # Pack the footer before the flexible workspace to protect it at small heights.
+        footer = ttk.Frame(self.root, padding=(px(18), px(7)))
+        footer.pack(side=tk.BOTTOM, fill=tk.X)
+        footer.columnconfigure(0, weight=1)
+        self.save_state_var = tk.StringVar(value="助手稿：尚未保存")
+        self.save_state_label = ttk.Label(footer, textvariable=self.save_state_var, style="Muted.TLabel")
+        self.save_state_label.grid(row=0, column=0, sticky="w")
+        self.toolbar_interval_var = tk.StringVar()
+        interval_box = ttk.Frame(footer)
+        interval_box.grid(row=0, column=1, sticky="e", padx=(px(8), px(16)))
+        ttk.Label(interval_box, text="自动保存", style="Small.TLabel").pack(side=tk.LEFT, padx=(0, px(6)))
+        self.toolbar_interval_combo = ttk.Combobox(
+            interval_box, textvariable=self.toolbar_interval_var, state="readonly", width=6)
+        self.toolbar_interval_combo.pack(side=tk.LEFT)
+        self.toolbar_interval_combo.bind("<<ComboboxSelected>>", self._on_autosave_interval_selected)
+        self._refresh_toolbar_interval_control()
+        ttk.Checkbutton(footer, text="剪贴板监听", variable=self.clipboard_enabled_var,
+                        command=self._on_clipboard_toggle).grid(row=0, column=2, sticky="e")
+        self.status_var = tk.StringVar(value="")
+        self.status_label = ttk.Label(footer, textvariable=self.status_var, style="Info.TLabel",
+                                      anchor="w", justify=tk.LEFT, wraplength=px(1100))
+        self.status_label.grid(row=1, column=0, columnspan=3, sticky="ew", pady=(px(4), 0))
+        ttk.Separator(self.root).pack(side=tk.BOTTOM, fill=tk.X)
 
-        left = ttk.Frame(paned)
-        right = ttk.Frame(paned, width=500)
-        paned.add(left, weight=3)
-        paned.add(right, weight=2)
-
-        self._build_editor(left)
-        self._build_side_panel(right)
+        self.compact_nav = ttk.Frame(self.root, padding=(px(18), 0, px(18), px(8)))
+        self.editor_page_button = ttk.Button(self.compact_nav, text="正文", command=lambda: self._show_workspace_page("editor"))
+        self.editor_page_button.pack(side=tk.LEFT, padx=(0, px(8)))
+        self.assistant_page_button = ttk.Button(self.compact_nav, text="AI / 版本", command=lambda: self._show_workspace_page("assistant"))
+        self.assistant_page_button.pack(side=tk.LEFT)
+        self.workspace = tk.PanedWindow(self.root, orient=tk.HORIZONTAL,
+            background=COLORS["background"], borderwidth=0, sashwidth=px(12),
+            sashrelief=tk.FLAT, opaqueresize=True)
+        self.workspace.pack(fill=tk.BOTH, expand=True, padx=px(18), pady=(0, px(12)))
+        self.editor_panel = ttk.Frame(self.workspace, style="Card.TFrame")
+        self.assistant_panel = ttk.Frame(self.workspace, style="Card.TFrame")
+        self.workspace.add(self.editor_panel, minsize=px(340), width=px(840), stretch="always")
+        self.workspace.add(self.assistant_panel, minsize=px(350), width=px(440), stretch="always")
+        self._build_editor(self.editor_panel)
+        self._build_side_panel(self.assistant_panel)
+        self.root.bind("<Configure>", self._on_workspace_resize, add="+")
+        self._update_source_context()
+        self._layout_after_id = self.root.after_idle(self._apply_workspace_layout)
 
     def _build_editor(self, parent: ttk.Frame) -> None:
-        """左侧论文编辑区。"""
-        top = ttk.Frame(parent, padding=(0, 0, 0, 6))
+        px = self.theme.px
+        top = ttk.Frame(parent, padding=(px(16), px(12)))
         top.pack(fill=tk.X)
-        ttk.Label(
-            top, text="论文正文", font=("Microsoft YaHei UI", 11, "bold")
-        ).pack(side=tk.LEFT)
-
+        top.columnconfigure(1, weight=1)
+        ttk.Label(top, text="正文", style="Heading.TLabel").grid(row=0, column=0, sticky="w")
         self.section_var = tk.StringVar(value="当前章节：其他")
-        ttk.Label(
-            top, textvariable=self.section_var, style="Badge.TLabel"
-        ).pack(side=tk.LEFT, padx=(14, 0))
+        self.section_label = ttk.Label(top, textvariable=self.section_var, style="Badge.TLabel")
+        self.section_label.grid(row=0, column=1, sticky="w", padx=px(16))
         self.count_var = tk.StringVar(value="0 字 / 1 行")
-        ttk.Label(top, textvariable=self.count_var, style="Muted.TLabel").pack(
-            side=tk.RIGHT
-        )
-
+        ttk.Label(top, textvariable=self.count_var, style="Muted.TLabel").grid(row=0, column=2, sticky="e")
+        ttk.Separator(parent).pack(fill=tk.X)
+        self.editor_details = ttk.Frame(parent, padding=(px(18), px(8)))
         self.section_overview_var = tk.StringVar(value="识别章节：暂无")
-        self.section_overview_label = ttk.Label(
-            parent,
-            textvariable=self.section_overview_var,
-            style="Muted.TLabel",
-            wraplength=520,
-            justify=tk.LEFT,
-        )
-        self.section_overview_label.pack(fill=tk.X, pady=(0, 6))
-
-        # 先为底部提示保留空间，再让编辑区填满剩余高度。
-        self.editor_hint_label = ttk.Label(
-            parent,
-            text=(
-                "提示：AI 默认处理选中的文字；未选中时处理全文。\n"
-                "粘贴或输入的内容按自动保存周期落盘；剪贴板导入和 AI 应用后会立即保存。"
-            ),
-            style="Muted.TLabel",
-            wraplength=520,
-            justify=tk.LEFT,
-        )
-        self.editor_hint_label.pack(
-            side=tk.BOTTOM, fill=tk.X, pady=(6, 0)
-        )
-
-        def resize_wrapped_labels(event: tk.Event) -> None:
-            # 左侧面板变窄时同步缩小 Label 的换行宽度，避免文字被裁切。
-            wrap = max(260, int(event.width) - 20)
-            self.section_overview_label.configure(wraplength=wrap)
-            self.editor_hint_label.configure(wraplength=wrap)
-
-        parent.bind("<Configure>", resize_wrapped_labels)
-
+        self.section_overview_label = ttk.Label(self.editor_details,
+            textvariable=self.section_overview_var, style="Small.TLabel", wraplength=px(600))
+        self.section_overview_label.pack(fill=tk.X)
+        bottom = ttk.Frame(parent, padding=(px(16), px(6)))
+        bottom.pack(side=tk.BOTTOM, fill=tk.X)
+        bottom.columnconfigure(0, weight=1)
+        self.editor_hint_label = ttk.Label(bottom, text="纯文本编辑 · 不改变导出排版",
+                                           style="Small.TLabel")
+        self.editor_hint_label.grid(row=0, column=0, sticky="w")
+        self.details_button = ttk.Button(bottom, text="章节信息", style="Quiet.TButton",
+                                          command=self._toggle_editor_details)
+        self.details_button.grid(row=0, column=1, sticky="e")
         editor_frame = ttk.Frame(parent)
+        self.editor_frame = editor_frame
         editor_frame.pack(fill=tk.BOTH, expand=True)
         editor_frame.rowconfigure(0, weight=1)
         editor_frame.columnconfigure(0, weight=1)
-
-        self.editor = tk.Text(
-            editor_frame,
-            wrap=tk.WORD,
-            undo=True,
-            # 后台 Word 同步会周期性替换全文；限制撤销步数，避免长时间运行时
-            # Tk 的完整文本撤销栈无限增长。
-            maxundo=200,
-            autoseparators=True,
-            font=self.editor_font,
-            spacing1=2,
-            spacing3=4,
-            padx=12,
-            pady=10,
-            relief=tk.FLAT,
-            borderwidth=1,
-            highlightthickness=1,
-            highlightbackground="#cbd5e1",
-            highlightcolor="#60a5fa",
-            insertbackground="#1f2937",
-            selectbackground="#bfdbfe",
-            background="#ffffff",
-            foreground="#111827",
-        )
+        self.editor = tk.Text(editor_frame, width=1, height=1, wrap=tk.WORD,
+            undo=True, maxundo=200, autoseparators=True, font=self.editor_font,
+            spacing1=px(3), spacing2=px(7), spacing3=px(7),
+            padx=px(24), pady=px(22), relief=tk.FLAT, borderwidth=0,
+            highlightthickness=1, highlightbackground=COLORS["surface"],
+            highlightcolor=COLORS["primary"], insertbackground=COLORS["text"],
+            selectbackground=COLORS["selection"], selectforeground=COLORS["text"],
+            inactiveselectbackground=COLORS["selection"], exportselection=False,
+            background=COLORS["surface"], foreground=COLORS["text"])
         self.editor.grid(row=0, column=0, sticky="nsew")
-        scrollbar = ttk.Scrollbar(
-            editor_frame, orient=tk.VERTICAL, command=self.editor.yview
-        )
+        scrollbar = ttk.Scrollbar(editor_frame, orient=tk.VERTICAL, command=self.editor.yview)
         scrollbar.grid(row=0, column=1, sticky="ns")
         self.editor.configure(yscrollcommand=scrollbar.set)
-        self.editor.tag_configure(
-            "section_heading",
-            font=("Microsoft YaHei UI", 12, "bold"),
-            foreground="#1d4ed8",
-            spacing1=8,
-            spacing3=3,
-        )
+        self.editor.tag_configure("section_heading", font=self.theme.heading,
+            foreground=COLORS["text"], spacing1=px(16), spacing3=px(8))
         self.editor.tag_configure("search_hit", background="#fef08a")
 
     def _build_side_panel(self, parent: ttk.Frame) -> None:
-        """右侧面板：自动保存间隔 + Notebook（AI、版本、设置）。"""
-        # 自动保存间隔从工具栏移到“设置”标签页上方，与设置入口同侧。
-        autosave_row = ttk.Frame(parent)
-        autosave_row.pack(fill=tk.X, pady=(0, 6))
-        ttk.Label(autosave_row, text="自动保存").pack(side=tk.LEFT)
-        self.toolbar_interval_var = tk.StringVar()
-        self.toolbar_interval_combo = ttk.Combobox(
-            autosave_row,
-            textvariable=self.toolbar_interval_var,
-            state="readonly",
-            width=8,
-        )
-        self.toolbar_interval_combo.pack(side=tk.LEFT, padx=(6, 0))
-        self.toolbar_interval_combo.bind(
-            "<<ComboboxSelected>>", self._on_autosave_interval_selected
-        )
-        self._refresh_toolbar_interval_control()
-
+        px = self.theme.px
         self.notebook = ttk.Notebook(parent)
-        self.notebook.pack(fill=tk.BOTH, expand=True)
-        self.ai_tab = ttk.Frame(self.notebook, padding=10)
-        self.version_tab = ttk.Frame(self.notebook, padding=10)
-        self.settings_tab = ttk.Frame(self.notebook, padding=4)
+        self.notebook.pack(fill=tk.BOTH, expand=True, padx=1, pady=1)
+        self.ai_tab = ttk.Frame(self.notebook)
+        self.version_tab = ttk.Frame(self.notebook, padding=px(14))
         self.notebook.add(self.ai_tab, text="AI 辅助")
         self.notebook.add(self.version_tab, text="版本历史")
-        self.notebook.add(self.settings_tab, text="设置")
         self._build_ai_tab()
         self._build_version_tab()
+        # Eagerly construct settings variables so existing runtime callbacks remain valid.
+        # Closing this nonmodal window withdraws it; it never destroys those widgets.
+        self.settings_window = tk.Toplevel(self.root)
+        self.settings_window.withdraw()
+        self.settings_window.title("设置 · 论文实时写作助手")
+        self.settings_window.transient(self.root)
+        self.settings_window.protocol("WM_DELETE_WINDOW", self.settings_window.withdraw)
+        self.settings_window.bind("<Escape>", lambda _event: self.settings_window.withdraw())
+        self.settings_window.configure(background=COLORS["surface"])
+        self.settings_window.minsize(px(620), min(px(480), self.root.winfo_screenheight()-px(100)))
+        self.settings_tab = ttk.Frame(self.settings_window, padding=px(12))
+        self.settings_tab.pack(fill=tk.BOTH, expand=True)
         self._build_settings_tab()
 
     def _build_ai_tab(self) -> None:
-        parent = self.ai_tab
+        """AI controls live in a scrollable column so high DPI never hides results."""
+        px = self.theme.px
+        outer = self.ai_tab
+        outer.rowconfigure(0, weight=1)
+        outer.columnconfigure(0, weight=1)
+        self.ai_canvas = tk.Canvas(outer, highlightthickness=0, background=COLORS["surface"])
+        self.ai_canvas.grid(row=0, column=0, sticky="nsew")
+        self.ai_scrollbar = ttk.Scrollbar(outer, orient=tk.VERTICAL, command=self.ai_canvas.yview)
+        self.ai_scrollbar.grid(row=0, column=1, sticky="ns")
+        self.ai_canvas.configure(yscrollcommand=self.ai_scrollbar.set)
+        parent = ttk.Frame(self.ai_canvas, padding=px(14))
+        window_id = self.ai_canvas.create_window((0, 0), window=parent, anchor="nw")
+        parent.bind("<Configure>", lambda _event: self.ai_canvas.configure(scrollregion=self.ai_canvas.bbox("all")))
+        self.ai_canvas.bind("<Configure>", lambda event: self.ai_canvas.itemconfigure(window_id, width=event.width))
+
+        def scroll_ai(event: tk.Event) -> str | None:
+            bounds = self.ai_canvas.bbox("all")
+            if bounds and bounds[3] > self.ai_canvas.winfo_height():
+                self.ai_canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+                return "break"
+            return None
+
+        def bind_wheel(widget: tk.Misc) -> None:
+            if widget.winfo_class() not in {"Text", "TCombobox", "TSpinbox", "Entry", "TEntry"}:
+                widget.bind("<MouseWheel>", scroll_ai, add="+")
+            for child in widget.winfo_children():
+                bind_wheel(child)
+
         parent.columnconfigure(0, weight=1)
-        parent.rowconfigure(5, weight=1)
-
+        ttk.Label(parent, text="处理设置", style="Small.TLabel").grid(row=0, column=0, sticky="w", pady=(0, px(8)))
         row = ttk.Frame(parent)
-        row.grid(row=0, column=0, sticky="ew")
+        row.grid(row=1, column=0, sticky="ew")
         row.columnconfigure(1, weight=1)
-        ttk.Label(row, text="操作").grid(row=0, column=0, sticky="w", padx=(0, 8))
+        ttk.Label(row, text="操作", style="Muted.TLabel").grid(row=0, column=0, padx=(0, px(12)))
         self.action_var = tk.StringVar(value=AI_ACTIONS[0])
-        self.action_combo = ttk.Combobox(
-            row,
-            textvariable=self.action_var,
-            values=list(AI_ACTIONS),
-            state="readonly",
-            width=18,
-        )
+        self.action_combo = ttk.Combobox(row, textvariable=self.action_var,
+            values=list(AI_ACTIONS), state="readonly", width=14)
         self.action_combo.grid(row=0, column=1, sticky="ew")
-
         self.ai_scope_var = tk.StringVar(value="处理范围：全文（0 字）")
-        ttk.Label(
-            parent, textvariable=self.ai_scope_var, style="Muted.TLabel"
-        ).grid(row=1, column=0, sticky="w", pady=(6, 2))
-
-        self.extra_var = tk.StringVar(value="")
-        extra_frame = ttk.Frame(parent)
-        extra_frame.grid(row=2, column=0, sticky="ew", pady=(2, 4))
-        extra_frame.columnconfigure(1, weight=1)
-        ttk.Label(extra_frame, text="补充要求").grid(
-            row=0, column=0, sticky="w", padx=(0, 8)
-        )
-        self.extra_entry = ttk.Entry(extra_frame, textvariable=self.extra_var)
+        ttk.Label(parent, textvariable=self.ai_scope_var, style="Badge.TLabel").grid(
+            row=2, column=0, sticky="w", pady=(px(9), px(4)))
+        ttk.Label(parent, text="未选中时处理全文；选中后只处理选区。",
+                  style="Small.TLabel").grid(row=3, column=0, sticky="w", pady=(0, px(8)))
+        extra = ttk.Frame(parent)
+        extra.grid(row=4, column=0, sticky="ew")
+        extra.columnconfigure(1, weight=1)
+        ttk.Label(extra, text="补充要求", style="Muted.TLabel").grid(row=0, column=0, padx=(0, px(12)))
+        self.extra_var = tk.StringVar()
+        self.extra_entry = ttk.Entry(extra, textvariable=self.extra_var, width=10)
         self.extra_entry.grid(row=0, column=1, sticky="ew")
-
-        run_row = ttk.Frame(parent)
-        run_row.grid(row=3, column=0, sticky="ew", pady=(4, 8))
-        self.ai_run_button = ttk.Button(
-            run_row,
-            text="执行 AI（Ctrl+Enter）",
-            style="Accent.TButton",
-            command=self._run_ai,
-        )
-        self.ai_run_button.pack(side=tk.LEFT)
-        self.ai_progress = ttk.Progressbar(
-            run_row, mode="indeterminate", length=90
-        )
-        self.ai_progress.pack(side=tk.LEFT, padx=(10, 0))
-        self.ai_status_var = tk.StringVar(value="")
-        ttk.Label(
-            run_row, textvariable=self.ai_status_var, style="Muted.TLabel"
-        ).pack(side=tk.LEFT, padx=(10, 0))
-
-        ttk.Label(
-            parent, text="AI 输出（可直接编辑后再应用）", style="Muted.TLabel"
-        ).grid(row=4, column=0, sticky="w", pady=(0, 4))
-
+        run = ttk.Frame(parent)
+        run.grid(row=5, column=0, sticky="ew", pady=(px(10), px(10)))
+        run.columnconfigure(2, weight=1)
+        self.ai_run_button = ttk.Button(run, text="生成结果", command=self._run_ai)
+        self.ai_run_button.grid(row=0, column=0, sticky="w")
+        self.ai_progress = ttk.Progressbar(run, mode="indeterminate", length=px(48))
+        self.ai_progress.grid(row=0, column=1, padx=px(10))
+        self.ai_status_var = tk.StringVar(value="Ctrl+Enter 生成")
+        ttk.Label(run, textvariable=self.ai_status_var, style="Small.TLabel",
+                  anchor="e").grid(row=0, column=2, sticky="e")
+        ttk.Separator(parent).grid(row=6, column=0, sticky="ew")
+        result_header = ttk.Frame(parent)
+        result_header.grid(row=7, column=0, sticky="ew", pady=(px(10), px(6)))
+        ttk.Label(result_header, text="建议结果", style="Subheading.TLabel").pack(side=tk.LEFT)
+        ttk.Label(result_header, text="可编辑", style="Small.TLabel").pack(side=tk.LEFT, padx=px(10))
+        ttk.Button(result_header, text="清空", style="Quiet.TButton",
+                   command=self._clear_ai_output).pack(side=tk.RIGHT)
         output_frame = ttk.Frame(parent)
-        output_frame.grid(row=5, column=0, sticky="nsew")
-        output_frame.rowconfigure(0, weight=1)
+        output_frame.grid(row=8, column=0, sticky="ew")
         output_frame.columnconfigure(0, weight=1)
-        self.ai_output = tk.Text(
-            output_frame,
-            wrap=tk.WORD,
-            height=14,
-            font=("Microsoft YaHei UI", 10),
-            padx=8,
-            pady=7,
-            relief=tk.FLAT,
-            borderwidth=1,
-            highlightthickness=1,
-            highlightbackground="#cbd5e1",
-            background="#f8fafc",
-            foreground="#0f172a",
-            insertbackground="#1f2937",
-        )
+        self.ai_output = tk.Text(output_frame, width=1, height=8, wrap=tk.WORD,
+            font=self.editor_font, padx=px(14), pady=px(12), spacing2=px(5),
+            spacing3=px(5), relief=tk.FLAT, borderwidth=0, highlightthickness=1,
+            highlightbackground=COLORS["border"], highlightcolor=COLORS["primary"],
+            background=COLORS["field"], foreground=COLORS["text"],
+            insertbackground=COLORS["text"], selectbackground=COLORS["selection"],
+            selectforeground=COLORS["text"], exportselection=False)
         self.ai_output.grid(row=0, column=0, sticky="nsew")
-        output_scroll = ttk.Scrollbar(
-            output_frame, orient=tk.VERTICAL, command=self.ai_output.yview
-        )
-        output_scroll.grid(row=0, column=1, sticky="ns")
-        self.ai_output.configure(yscrollcommand=output_scroll.set)
-        self.ai_output.insert(
-            "1.0",
-            "AI 结果会显示在这里。\n\n"
-            "建议操作流程：在左侧选中一段文字 → 选择操作 → 执行 AI → "
-            "检查结果 → 应用到论文。",
-        )
-
+        scroll = ttk.Scrollbar(output_frame, orient=tk.VERTICAL, command=self.ai_output.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.ai_output.configure(yscrollcommand=scroll.set)
+        self.ai_empty_hint = tk.Label(self.ai_output,
+            text="选中正文中的一段文字\n选择操作，再生成建议结果",
+            font=self.theme.ui, foreground=COLORS["muted"], background=COLORS["field"],
+            justify=tk.CENTER, wraplength=px(260))
+        self.ai_empty_hint.place(relx=.5, rely=.45, anchor="center", relwidth=.88)
+        self.ai_empty_hint.bind("<Button-1>", lambda _event: self.ai_output.focus_set())
+        self.ai_output.bind("<<Modified>>", self._on_ai_output_modified)
         buttons = ttk.Frame(parent)
-        buttons.grid(row=6, column=0, sticky="ew", pady=(8, 0))
-        self.ai_replace_button = ttk.Button(
-            buttons, text="替换选中内容", command=self._apply_ai_replace
-        )
-        self.ai_replace_button.pack(side=tk.LEFT, padx=(0, 6))
-        self.ai_insert_button = ttk.Button(
-            buttons, text="插入光标处", command=self._apply_ai_insert
-        )
-        self.ai_insert_button.pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(buttons, text="复制结果", command=self._copy_ai_result).pack(
-            side=tk.LEFT, padx=(0, 6)
-        )
-        ttk.Button(buttons, text="清空", command=self._clear_ai_output).pack(
-            side=tk.LEFT
-        )
+        buttons.grid(row=9, column=0, sticky="ew", pady=(px(10), 0))
+        for col in range(3):
+            buttons.columnconfigure(col, weight=1)
+        self.ai_copy_button = ttk.Button(buttons, text="复制结果", style="Accent.TButton", command=self._copy_ai_result)
+        self.ai_copy_button.grid(row=0, column=0, sticky="ew", padx=(0, px(6)))
+        self.ai_insert_button = ttk.Button(buttons, text="插入助手稿", command=self._apply_ai_insert)
+        self.ai_insert_button.grid(row=0, column=1, sticky="ew", padx=(0, px(6)))
+        self.ai_replace_button = ttk.Button(buttons, text="替换选区", command=self._apply_ai_replace)
+        self.ai_replace_button.grid(row=0, column=2, sticky="ew")
         self._set_ai_action_buttons(False)
+        self.ai_privacy_label = ttk.Label(parent,
+            text="生成时向模型服务发送选区或全文，请核对事实与引用。\n应用仅修改助手稿，不会自动回写 WPS。",
+            style="Small.TLabel", justify=tk.LEFT, wraplength=px(360))
+        self.ai_privacy_label.grid(row=10, column=0, sticky="ew", pady=(px(8), 0))
+        bind_wheel(parent)
+        parent.update_idletasks()
+        self.ai_canvas.configure(scrollregion=self.ai_canvas.bbox("all"))
 
-        ttk.Label(
-            parent,
-            text=(
-                "AI 生成内容仅作为写作辅助，\n"
-                "请核对事实、数据与引用后再使用。\n"
-                "执行 AI 时，选中的文本会发送到当前模型服务。"
-            ),
-            style="Muted.TLabel",
-            wraplength=440,
-            justify=tk.LEFT,
-        ).grid(row=7, column=0, sticky="w", pady=(8, 0))
+    def _on_ai_output_modified(self, _event: tk.Event | None = None) -> None:
+        if not self.ai_output.edit_modified():
+            return
+        self.ai_output.edit_modified(False)
+        if self.ai_output.get("1.0", "end-1c").strip():
+            self.ai_empty_hint.place_forget()
+        else:
+            self.ai_empty_hint.place(relx=.5, rely=.45, anchor="center", relwidth=.88)
+
+    def _open_settings(self) -> None:
+        px = self.theme.px
+        win = self.settings_window
+        if not win.winfo_viewable():
+            width = min(px(850), self.root.winfo_screenwidth()-px(60))
+            height = min(px(820), self.root.winfo_screenheight()-px(100))
+            x = max(0, min(self.root.winfo_x()+px(80), self.root.winfo_screenwidth()-width))
+            y = max(0, min(self.root.winfo_y()+px(40), self.root.winfo_screenheight()-height))
+            win.geometry(f"{width}x{height}+{x}+{y}")
+        win.deiconify()
+        win.lift()
+        win.focus_set()
+
+    def _show_source_details(self) -> None:
+        path = self.config.doc_watch_path or "未选择"
+        word = self.word_sync_status_var.get() or "Word 后台同步：关闭"
+        messagebox.showinfo("来源详情",
+            f"文件监视目标：\n{path}\n\n{word}\n\n"
+            "WPS 文件监视只读取已保存的磁盘内容，不会自动回写源文件。",
+            parent=self.root)
+
+    def _toggle_editor_details(self) -> None:
+        self._editor_details_open = not self._editor_details_open
+        if self._editor_details_open:
+            self.editor_details.pack(fill=tk.X, before=self.editor_frame)
+        else:
+            self.editor_details.pack_forget()
+        self.details_button.configure(text="收起章节" if self._editor_details_open else "章节信息")
+
+    def _update_source_context(self) -> None:
+        if not hasattr(self, "source_name_var"):
+            return
+        if self._word_sync_is_locked():
+            name = self._word_sync_document_name or "Word 文档"
+            hint = "Microsoft Word 正文读取 · 文件监视暂不接管编辑区"
+        elif self.config.doc_watch_enabled and self.config.doc_watch_path:
+            name = Path(self.config.doc_watch_path).name
+            hint = "保存后读取 · 不包含 WPS 未保存内容"
+        else:
+            name = self._document_name or "未选择来源文件"
+            hint = "本地助手稿 · 可选择来源文件，或直接编辑正文"
+        self.source_name_var.set(self._display_document_name(name, 44))
+        self.source_hint_var.set(hint)
+
+    def _on_workspace_resize(self, event: tk.Event) -> None:
+        if event.widget is not self.root or self._closing:
+            return
+        if self._layout_after_id is not None:
+            self.root.after_cancel(self._layout_after_id)
+        self._layout_after_id = self.root.after(80, self._apply_workspace_layout)
+
+    def _show_workspace_page(self, page: str) -> None:
+        self._compact_page = page
+        self._apply_workspace_layout()
+
+    def _apply_workspace_layout(self) -> None:
+        self._layout_after_id = None
+        if self._closing or not self.root.winfo_exists():
+            return
+        px = self.theme.px
+        width = self.root.winfo_width()
+        compact = width < px(1120)
+        changed = compact != self._compact_layout
+        self._compact_layout = compact
+        if compact:
+            if not self.compact_nav.winfo_manager():
+                self.compact_nav.pack(fill=tk.X, before=self.workspace)
+            self.workspace.paneconfigure(self.editor_panel, hide=self._compact_page != "editor", minsize=px(240))
+            self.workspace.paneconfigure(self.assistant_panel, hide=self._compact_page != "assistant", minsize=px(240))
+            self.editor_page_button.configure(style="Accent.TButton" if self._compact_page == "editor" else "TButton")
+            self.assistant_page_button.configure(style="Accent.TButton" if self._compact_page == "assistant" else "TButton")
+            self.header_subtitle.pack_forget()
+            self.security_label.pack_forget()
+            for widget in (self.word_scope_label, self.word_note_label, self.word_f5_label):
+                widget.grid_remove()
+        else:
+            self.compact_nav.pack_forget()
+            self.workspace.paneconfigure(self.editor_panel, hide=False, minsize=px(340))
+            self.workspace.paneconfigure(self.assistant_panel, hide=False, minsize=px(350))
+            if not self.header_subtitle.winfo_manager():
+                self.header_subtitle.pack(side=tk.LEFT, padx=(px(16), 0))
+            if not self.security_label.winfo_manager():
+                self.security_label.pack(side=tk.LEFT, padx=(0, px(14)), before=self.save_button)
+            for widget in (self.word_scope_label, self.word_note_label, self.word_f5_label):
+                if not widget.winfo_manager():
+                    widget.grid()
+            if changed:
+                self.workspace.sash_place(0, int(max(1, self.workspace.winfo_width()) * .64), 0)
+        self.status_label.configure(wraplength=max(px(240), width-px(42)))
+        self.section_overview_label.configure(wraplength=max(px(200), self.editor_panel.winfo_width()-px(40)))
+        self.ai_privacy_label.configure(wraplength=max(px(230), self.assistant_panel.winfo_width()-px(36)))
+        self.source_name_label.configure(wraplength=max(px(180), width-px(590)))
+        self.docx_watch_status_label.configure(wraplength=max(px(220), width-px(480)))
+        # The settings form owns its width independently of the workspace split.
 
     def _build_version_tab(self) -> None:
+        px = self.theme.px
         parent = self.version_tab
         parent.columnconfigure(0, weight=1)
-        parent.rowconfigure(2, weight=1, minsize=90)
-        parent.rowconfigure(4, weight=1, minsize=100)
-
+        parent.rowconfigure(2, weight=1)
+        parent.rowconfigure(4, weight=1)
         top = ttk.Frame(parent)
         top.grid(row=0, column=0, sticky="ew")
-        ttk.Label(
-            top, text="历史版本（最新在上）", font=("Microsoft YaHei UI", 10, "bold")
-        ).pack(side=tk.LEFT)
-        ttk.Button(top, text="刷新", command=self._refresh_versions).pack(
-            side=tk.RIGHT
-        )
-
-        ttk.Label(
-            parent,
-            text="每次内容变化保存时自动生成完整快照；★ 表示当前版本。",
-            style="Muted.TLabel",
-        ).grid(row=1, column=0, sticky="w", pady=(4, 6))
-
+        ttk.Label(top, text="历史版本", style="Subheading.TLabel").pack(side=tk.LEFT)
+        ttk.Button(top, text="刷新", style="Quiet.TButton", command=self._refresh_versions).pack(side=tk.RIGHT)
+        ttk.Label(parent, text="最新在上 · “当前”标记当前版本", style="Small.TLabel").grid(
+            row=1, column=0, sticky="w", pady=(0, px(8)))
         tree_frame = ttk.Frame(parent)
         tree_frame.grid(row=2, column=0, sticky="nsew")
         tree_frame.rowconfigure(0, weight=1)
         tree_frame.columnconfigure(0, weight=1)
-        columns = ("time", "source", "document", "chars", "note")
-        self.version_tree = ttk.Treeview(
-            tree_frame,
-            columns=columns,
-            show="headings",
-            selectmode="extended",
-            height=6,
-        )
-        headings = {
-            "time": ("时间", 130, tk.W),
-            "source": ("来源方式", 75, tk.W),
-            "document": ("来源文档", 130, tk.W),
-            "chars": ("字数", 48, tk.E),
-            "note": ("说明", 95, tk.W),
-        }
-        for key, (text, width, anchor) in headings.items():
-            self.version_tree.heading(key, text=text)
-            self.version_tree.column(
-                key, width=width, anchor=anchor, stretch=(key == "note")
-            )
+        columns = ("state", "time", "source", "document", "chars", "note")
+        self.version_tree = ttk.Treeview(tree_frame, columns=columns,
+            displaycolumns=("state", "time", "source", "chars"), show="headings", selectmode="extended", height=4)
+        for key, title, width in (("state", "状态", 52), ("time", "保存时间", 120), ("source", "来源", 90),
+                                  ("document", "文档", 140), ("chars", "字数", 68), ("note", "说明", 160)):
+            self.version_tree.heading(key, text=title)
+            self.version_tree.column(key, width=px(width), minwidth=px(40),
+                                     anchor=tk.CENTER if key == "state" else (tk.E if key == "chars" else tk.W),
+                                     stretch=key in {"time", "source"})
         self.version_tree.grid(row=0, column=0, sticky="nsew")
-        tree_scroll = ttk.Scrollbar(
-            tree_frame, orient=tk.VERTICAL, command=self.version_tree.yview
-        )
-        tree_scroll.grid(row=0, column=1, sticky="ns")
-        self.version_tree.configure(yscrollcommand=tree_scroll.set)
+        scroll = ttk.Scrollbar(tree_frame, orient=tk.VERTICAL, command=self.version_tree.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.version_tree.configure(yscrollcommand=scroll.set)
         self.version_tree.bind("<Control-a>", self._select_all_versions_event)
         self.version_tree.bind("<Button-3>", self._show_version_menu)
-        self.version_menu = tk.Menu(self.root, tearoff=0)
-        self.version_compare_submenu = tk.Menu(self.version_menu, tearoff=0)
-        self.version_compare_submenu.add_command(
-            label="与当前编辑区对比",
-            command=self._compare_selected_version,
-        )
-        self.version_menu.add_cascade(
-            label="对比", menu=self.version_compare_submenu
-        )
-        self.version_menu.add_command(
-            label="回退到选中版本", command=self._rollback_selected
-        )
+        self.version_menu = tk.Menu(self.root, tearoff=False)
+        self.version_compare_submenu = tk.Menu(self.version_menu, tearoff=False)
+        self.version_compare_submenu.add_command(label="与当前助手稿对比", command=self._compare_selected_version)
+        self.version_menu.add_cascade(label="对比", menu=self.version_compare_submenu)
+        self.version_menu.add_command(label="恢复所选版本", command=self._rollback_selected)
         self.version_menu.add_separator()
-        self.version_menu.add_command(
-            label="删除选中版本", command=self._delete_selected_versions
-        )
-
-        self.version_preview_title_var = tk.StringVar(value="版本预览")
-        ttk.Label(
-            parent,
-            textvariable=self.version_preview_title_var,
-            style="Muted.TLabel",
-        ).grid(row=3, column=0, sticky="w", pady=(8, 4))
-
-        preview_frame = ttk.Frame(parent)
-        preview_frame.grid(row=4, column=0, sticky="nsew")
-        preview_frame.rowconfigure(0, weight=1)
-        preview_frame.columnconfigure(0, weight=1)
-        self.version_preview = tk.Text(
-            preview_frame,
-            wrap=tk.WORD,
-            height=6,
-            font=("宋体", 10),
-            padx=8,
-            pady=7,
-            relief=tk.FLAT,
-            borderwidth=1,
-            highlightthickness=1,
-            highlightbackground="#cbd5e1",
-            background="#f8fafc",
-            state=tk.DISABLED,
-        )
+        self.version_menu.add_command(label="删除所选版本…", command=self._delete_selected_versions)
+        self.version_preview_title_var = tk.StringVar(value="版本详情")
+        ttk.Label(parent, textvariable=self.version_preview_title_var, style="Small.TLabel",
+                  wraplength=px(360), justify=tk.LEFT).grid(row=3, column=0, sticky="ew", pady=px(8))
+        preview = ttk.Frame(parent)
+        preview.grid(row=4, column=0, sticky="nsew")
+        preview.rowconfigure(0, weight=1)
+        preview.columnconfigure(0, weight=1)
+        self.version_preview = tk.Text(preview, width=1, height=3, wrap=tk.WORD,
+            font=self.editor_font, padx=px(12), pady=px(10), spacing2=px(5),
+            relief=tk.FLAT, borderwidth=0, highlightthickness=1,
+            highlightbackground=COLORS["border"], background=COLORS["field"],
+            foreground=COLORS["text"], selectbackground=COLORS["selection"],
+            selectforeground=COLORS["text"], exportselection=False, state=tk.DISABLED)
         self.version_preview.grid(row=0, column=0, sticky="nsew")
-        preview_scroll = ttk.Scrollbar(
-            preview_frame, orient=tk.VERTICAL, command=self.version_preview.yview
-        )
-        preview_scroll.grid(row=0, column=1, sticky="ns")
-        self.version_preview.configure(yscrollcommand=preview_scroll.set)
-
+        scroll = ttk.Scrollbar(preview, orient=tk.VERTICAL, command=self.version_preview.yview)
+        scroll.grid(row=0, column=1, sticky="ns")
+        self.version_preview.configure(yscrollcommand=scroll.set)
         buttons = ttk.Frame(parent)
-        buttons.grid(row=5, column=0, sticky="ew", pady=(8, 0))
-        self.version_compare_button = ttk.Button(
-            buttons, text="对比当前编辑区", command=self._compare_selected_version
-        )
-        self.version_compare_button.pack(side=tk.LEFT, padx=(0, 6))
-        self.rollback_button = ttk.Button(
-            buttons, text="回退到选中版本", command=self._rollback_selected
-        )
-        self.rollback_button.pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(
-            buttons, text="回退到上一版", command=self._rollback_previous
-        ).pack(side=tk.LEFT, padx=(0, 6))
-        ttk.Button(
-            buttons, text="打开版本目录", command=self._open_versions_dir
-        ).pack(side=tk.LEFT)
-
-        delete_buttons = ttk.Frame(parent)
-        delete_buttons.grid(row=6, column=0, sticky="ew", pady=(6, 0))
-        self.version_delete_button = ttk.Button(
-            delete_buttons,
-            text="删除选中版本",
-            command=self._delete_selected_versions,
-        )
-        self.version_delete_button.pack(side=tk.LEFT, padx=(0, 6))
-        self.version_select_all_button = ttk.Button(
-            delete_buttons, text="全选", command=self._select_all_versions
-        )
-        self.version_select_all_button.pack(side=tk.LEFT, padx=(0, 6))
-        self.version_clear_all_button = ttk.Button(
-            delete_buttons,
-            text="清空全部版本",
-            command=self._clear_all_versions,
-        )
-        self.version_clear_all_button.pack(side=tk.LEFT)
-
-        ttk.Label(
-            parent,
-            text=(
-                "右键记录可“与当前编辑区对比”，新增绿色、删除红色。\n"
-                "回退前自动生成快照。删除不可撤销，仅删除历史快照；\n"
-                "当前稿、current.*、backups 不受影响。\n"
-                "支持 Ctrl/Shift 多选；清空后继续编辑仍会生成新版本。"
-            ),
-            style="Muted.TLabel",
-            wraplength=440,
-            justify=tk.LEFT,
-        ).grid(row=7, column=0, sticky="w", pady=(8, 0))
+        buttons.grid(row=5, column=0, sticky="ew", pady=(px(10), 0))
+        self.version_compare_button = ttk.Button(buttons, text="对比当前稿", command=self._compare_selected_version)
+        self.version_compare_button.pack(side=tk.LEFT, padx=(0, px(6)))
+        self.rollback_button = ttk.Button(buttons, text="恢复所选", command=self._rollback_selected)
+        self.rollback_button.pack(side=tk.LEFT)
+        tools = ttk.Menubutton(buttons, text="更多")
+        tools.pack(side=tk.RIGHT)
+        menu = tk.Menu(tools, tearoff=False)
+        menu.add_command(label="恢复上一版本", command=self._rollback_previous)
+        menu.add_command(label="打开版本目录", command=self._open_versions_dir)
+        tools.configure(menu=menu)
+        delete = ttk.Frame(parent)
+        delete.grid(row=6, column=0, sticky="ew", pady=(px(6), 0))
+        self.version_select_all_button = ttk.Button(delete, text="全选", style="Quiet.TButton", command=self._select_all_versions)
+        self.version_select_all_button.pack(side=tk.LEFT)
+        self.version_delete_button = ttk.Button(delete, text="删除所选…", style="Danger.TButton", command=self._delete_selected_versions)
+        self.version_delete_button.pack(side=tk.LEFT, padx=px(4))
+        self.version_clear_all_button = ttk.Button(delete, text="清空历史…", style="Danger.TButton", command=self._clear_all_versions)
+        self.version_clear_all_button.pack(side=tk.RIGHT)
+        ttk.Label(parent, text="恢复前保留当前稿；删除历史不可撤销。",
+                  style="Small.TLabel").grid(row=7, column=0, sticky="w", pady=(px(8), 0))
 
     def _build_settings_tab(self) -> None:
         """带纵向滚动的设置页。"""
@@ -860,7 +827,7 @@ class PaperAssistantApp:
         container.rowconfigure(0, weight=1)
         container.columnconfigure(0, weight=1)
 
-        canvas = tk.Canvas(container, highlightthickness=0)
+        canvas = tk.Canvas(container, highlightthickness=0, background=COLORS["surface"])
         scrollbar = ttk.Scrollbar(container, orient=tk.VERTICAL, command=canvas.yview)
         canvas.grid(row=0, column=0, sticky="nsew")
         scrollbar.grid(row=0, column=1, sticky="ns")
@@ -872,10 +839,27 @@ class PaperAssistantApp:
             "<Configure>",
             lambda _event: canvas.configure(scrollregion=canvas.bbox("all")),
         )
-        canvas.bind(
-            "<Configure>",
-            lambda event: canvas.itemconfigure(window_id, width=event.width),
-        )
+        def fit_settings(event: tk.Event) -> None:
+            canvas.itemconfigure(window_id, width=event.width)
+            for group in inner.winfo_children():
+                for widget in group.winfo_children():
+                    if isinstance(widget, ttk.Label) and int(widget.cget("wraplength") or 0):
+                        span = int(widget.grid_info().get("columnspan", 1))
+                        inset = 64 if span > 1 or widget.winfo_manager() == "pack" else 180
+                        widget.configure(wraplength=max(self.theme.px(220), event.width-self.theme.px(inset)))
+
+        canvas.bind("<Configure>", fit_settings)
+
+        def scroll_settings(event: tk.Event) -> str | None:
+            if event.widget.winfo_class() in {"TCombobox", "TSpinbox"}:
+                return None
+            bounds = canvas.bbox("all")
+            if bounds and bounds[3] > canvas.winfo_height():
+                canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+                return "break"
+            return None
+
+        self.settings_window.bind("<MouseWheel>", scroll_settings, add="+")
 
         # -------------------- AI 设置 --------------------
         ai_frame = ttk.LabelFrame(inner, text="AI 接口", padding=10)
@@ -923,7 +907,7 @@ class PaperAssistantApp:
         ).grid(row=3, column=1, sticky="w", pady=(0, 4))
 
         self.set_base_url_var = tk.StringVar(value=self.config.base_url)
-        ttk.Label(ai_frame, text="base_url").grid(
+        ttk.Label(ai_frame, text="服务地址").grid(
             row=4, column=0, sticky="w", pady=4
         )
         ttk.Entry(ai_frame, textvariable=self.set_base_url_var).grid(
@@ -963,7 +947,7 @@ class PaperAssistantApp:
         ttk.Label(ai_frame, text="生成参数").grid(
             row=8, column=0, sticky="w", pady=4
         )
-        ttk.Label(params, text="temperature").pack(side=tk.LEFT)
+        ttk.Label(params, text="生成随机性").grid(row=0, column=0, sticky="w", pady=3)
         self.set_temperature_var = tk.StringVar(
             value=f"{self.config.temperature:g}"
         )
@@ -974,8 +958,8 @@ class PaperAssistantApp:
             increment=0.1,
             width=5,
             textvariable=self.set_temperature_var,
-        ).pack(side=tk.LEFT, padx=(4, 12))
-        ttk.Label(params, text="max_tokens").pack(side=tk.LEFT)
+        ).grid(row=0, column=1, sticky="w", padx=(8, 0), pady=3)
+        ttk.Label(params, text="最大输出 Token").grid(row=1, column=0, sticky="w", pady=3)
         self.set_max_tokens_var = tk.StringVar(value=str(self.config.max_tokens))
         ttk.Spinbox(
             params,
@@ -984,8 +968,8 @@ class PaperAssistantApp:
             increment=256,
             width=7,
             textvariable=self.set_max_tokens_var,
-        ).pack(side=tk.LEFT, padx=(4, 12))
-        ttk.Label(params, text="超时(秒)").pack(side=tk.LEFT)
+        ).grid(row=1, column=1, sticky="w", padx=(8, 0), pady=3)
+        ttk.Label(params, text="请求超时（秒）").grid(row=2, column=0, sticky="w", pady=3)
         self.set_timeout_var = tk.StringVar(value=str(self.config.timeout))
         ttk.Spinbox(
             params,
@@ -994,7 +978,7 @@ class PaperAssistantApp:
             increment=10,
             width=5,
             textvariable=self.set_timeout_var,
-        ).pack(side=tk.LEFT, padx=(4, 0))
+        ).grid(row=2, column=1, sticky="w", padx=(8, 0), pady=3)
         ttk.Label(
             ai_frame,
             text=(
@@ -1174,10 +1158,14 @@ class PaperAssistantApp:
 
         word_buttons = ttk.Frame(word_frame)
         word_buttons.grid(row=3, column=0, columnspan=2, sticky="w", pady=4)
+        self.word_button = ttk.Button(
+            word_buttons, text="读取 / 重新锁定 Word", command=self._on_word_toolbar_action
+        )
+        self.word_button.pack(side=tk.LEFT, padx=(0, 6))
         self.word_relock_button = ttk.Button(
             word_buttons,
-            text="重新锁定当前 Word 文档",
-            command=self._relock_word_document,
+            text="锁定当前 Word 文档",
+            command=self._lock_current_word_document,
         )
         self.word_relock_button.pack(side=tk.LEFT, padx=(0, 6))
         ttk.Button(
@@ -1314,7 +1302,7 @@ class PaperAssistantApp:
         ttk.Label(
             doc_watch_frame,
             text=(
-                "WPS 用户请用工具栏左侧的“监视当前 WPS 文档”；修改后按 Ctrl+S。\n"
+                "WPS 用户请从顶部“选择来源”选择文件或尝试识别文档；修改后按 Ctrl+S。\n"
                 "原理：只轮询磁盘上的 .docx/.wps 的修改时间和大小，变化后只读解析；\n"
                 "文件未保存时磁盘不变，所以同步延迟约等于保存间隔 + 轮询间隔。\n"
                 "不会调用 COM、不会启动/修改 WPS 或 Word。\n"
@@ -1390,7 +1378,7 @@ class PaperAssistantApp:
             security_frame,
             text=(
                 "论文数据只保存在本机。\n"
-                "执行 AI 功能时，选中的文本会发送给所配置的模型服务；"
+                "执行 AI 功能时，选区或全文会发送给所配置的模型服务；"
                 "不发送其他本地信息。"
             ),
             style="Muted.TLabel",
@@ -1398,8 +1386,8 @@ class PaperAssistantApp:
             justify=tk.LEFT,
         ).pack(anchor="w", pady=(5, 0))
 
-        button_row = ttk.Frame(inner)
-        button_row.pack(fill=tk.X, pady=(4, 10))
+        button_row = ttk.Frame(container, padding=(8, 10))
+        button_row.grid(row=1, column=0, columnspan=2, sticky="ew")
         ttk.Button(
             button_row,
             text="保存设置",
@@ -1440,7 +1428,7 @@ class PaperAssistantApp:
         self.version_tree.bind("<<TreeviewSelect>>", self._on_version_select)
         self.root.bind("<Control-s>", self._on_ctrl_s)
         self.root.bind("<Control-Return>", self._on_ctrl_enter)
-        self.root.bind("<F5>", lambda _event: self._on_word_toolbar_action())
+        self.root.bind("<F5>", lambda _event: self._lock_current_word_document())
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
 
     def _load_initial_document(self) -> None:
@@ -1990,11 +1978,15 @@ class PaperAssistantApp:
 
     def _update_save_state(self) -> None:
         try:
-            state = "● 有未保存修改" if self.dirty else "✓ 已保存"
-            saved = f" · 上次 {self.last_saved_at[11:]}" if self.last_saved_at else ""
-            self.save_state_var.set(
-                f"{state}{saved} · 自动保存 {self.config.autosave_interval}s"
-            )
+            if self.dirty:
+                state = "助手稿：有未保存修改"
+            elif self.last_saved_at:
+                state = "助手稿：已保存"
+            else:
+                state = "助手稿：尚未保存"
+            saved = f" · {self.last_saved_at[11:]}" if self.last_saved_at else ""
+            self.save_state_var.set(f"{state}{saved}")
+            self._update_source_context()
             self.save_state_label.configure(
                 style="Warning.TLabel" if self.dirty else "Success.TLabel"
             )
@@ -2164,6 +2156,8 @@ class PaperAssistantApp:
             return
         self.word_reading = True
         self.word_button.state(["disabled"])
+        if hasattr(self, "word_read_button"):
+            self.word_read_button.state(["disabled"])
         self._set_status("正在通过 COM 读取当前 Word 文档…", "info")
 
         def worker() -> None:
@@ -2180,6 +2174,8 @@ class PaperAssistantApp:
     def _finish_word_read(self, document: ActiveWordDocument) -> None:
         self.word_reading = False
         self.word_button.state(["!disabled"])
+        if hasattr(self, "word_read_button"):
+            self.word_read_button.state(["!disabled"])
         self.logger.info("COM 读取 Word 成功：%d 字符", len(document.text))
         self._import_external_text(
             document.text,
@@ -2192,11 +2188,18 @@ class PaperAssistantApp:
     # Word 后台实时同步
     # ------------------------------------------------------------------
     def _on_word_toolbar_action(self) -> None:
-        """工具栏 Word 按钮：后台同步开启时重锁，否则执行手动读取。"""
+        """兼容旧入口：后台同步开启时重锁，否则执行手动读取。"""
         if self.config.word_sync_enabled:
             self._relock_word_document()
         else:
             self._read_word_document()
+
+    def _lock_current_word_document(self) -> None:
+        """锁定当前打开的 Word 文档；未开启后台同步时先自动开启。"""
+        if not self.config.word_sync_enabled:
+            self.word_sync_enabled_var.set(True)
+            self._on_word_sync_toggle()
+        self._relock_word_document()
 
     def _on_word_sync_toggle(self) -> None:
         enabled = self.word_sync_enabled_var.get()
@@ -2295,22 +2298,19 @@ class PaperAssistantApp:
 
     def _sync_word_toolbar_controls(self) -> None:
         enabled = bool(self.config.word_sync_enabled)
-        target_text = (
-            "重新锁定 Word（仅 Microsoft Word）"
-            if enabled
-            else "读取 Word（仅 Microsoft Word）"
-        )
+        target_text = "重新锁定 Word" if enabled else "读取 Word"
         try:
             self.word_button.configure(text=target_text)
             if enabled:
                 self.word_button.state(["!disabled"])
         except (tk.TclError, AttributeError):
             pass
+        if hasattr(self, "word_read_button"):
+            self.word_read_button.state(
+                ["disabled"] if self.word_reading else ["!disabled"]
+            )
         if hasattr(self, "word_relock_button"):
-            if enabled and self.word_sync_monitor is not None:
-                self.word_relock_button.state(["!disabled"])
-            else:
-                self.word_relock_button.state(["disabled"])
+            self.word_relock_button.state(["!disabled"])
 
     def _update_word_sync_display(self, state: WordSyncState | None) -> None:
         """更新工具栏和设置页的 Word 同步状态，不弹窗。"""
@@ -2318,39 +2318,40 @@ class PaperAssistantApp:
             return
 
         if not self.config.word_sync_enabled:
-            short = "Word：关闭"
+            short = "未开启"
             detail = "Word 后台同步已关闭。"
-            style = "Muted.TLabel"
+            color = COLORS["muted"]
         elif state is None:
-            short = "Word：等待连接"
+            short = "等待连接"
             detail = "Word 后台同步正在启动…"
-            style = "Muted.TLabel"
+            color = COLORS["muted"]
         elif state.code == STATUS_LOCKED:
             name = state.document_name or "Word 文档"
-            short_name = name if len(name) <= 20 else name[:19] + "…"
-            short = f"Word：{short_name}"
+            short_name = name if len(name) <= 32 else name[:31] + "…"
+            short = f"已锁定 · {short_name}"
             detail = f"{state.message}\n只同步 Word 正文；最小化后继续。"
-            style = "Success.TLabel"
+            color = COLORS["success"]
         elif state.code == STATUS_WAITING_WORD:
-            short = "Word：等待启动"
+            short = "等待 Word 启动"
             detail = state.message
-            style = "Muted.TLabel"
+            color = COLORS["warning"]
         elif state.code == STATUS_WAITING_DOCUMENT:
-            short = "Word：等待文档"
+            short = "等待 Word 文档"
             detail = state.message
-            style = "Warning.TLabel"
+            color = COLORS["warning"]
         elif state.code == STATUS_PAUSED:
-            short = "Word：已暂停"
+            short = "已暂停"
             detail = state.message
-            style = "Warning.TLabel"
+            color = COLORS["warning"]
         else:
-            short = "Word：异常"
+            short = "读取异常"
             detail = state.message or "Word 后台同步读取失败。"
-            style = "Danger.TLabel"
+            color = COLORS["danger"]
 
         try:
             self.word_sync_status_var.set(short)
-            self.word_sync_status_label.configure(style=style)
+            self.word_status_dot.configure(foreground=color)
+            self.word_sync_status_label.configure(foreground=color)
         except (tk.TclError, AttributeError):
             pass
         if hasattr(self, "word_sync_detail_var"):
@@ -2359,6 +2360,7 @@ class PaperAssistantApp:
             except tk.TclError:
                 pass
         self._sync_word_toolbar_controls()
+        self._update_source_context()
 
     def _handle_word_sync_state(
         self, session: int, state: WordSyncState
@@ -2550,7 +2552,12 @@ class PaperAssistantApp:
             return
         if self.word_sync_monitor is None:
             self._start_word_sync_monitor()
-            return
+            if self.word_sync_monitor is None:
+                self._set_status(
+                    "Word 同步未能启动，请确认已安装 pywin32 并检查日志。",
+                    "danger",
+                )
+                return
         if (
             self._word_sync_last_text is not None
             and self._get_editor_text() != self.last_saved_text
@@ -3073,7 +3080,7 @@ class PaperAssistantApp:
         )
         try:
             self.docx_watch_button.configure(
-                text="停止监视" if active else "监视 WPS/Word 文件…"
+                text="停止监视" if active else "开始监视"
             )
         except (tk.TclError, AttributeError):
             pass
@@ -3086,7 +3093,7 @@ class PaperAssistantApp:
             return
 
         if not self.config.doc_watch_enabled:
-            short = ""
+            short = "文件监视：未启用"
             detail = "文件监视：未启用"
             style = "Muted.TLabel"
         elif state is None:
@@ -3099,6 +3106,8 @@ class PaperAssistantApp:
             if state.path:
                 detail += f"\n路径：{state.path}"
             if state.code == DOCX_STATUS_OK:
+                stamp = datetime.fromtimestamp(state.last_mtime).strftime("%H:%M") if state.last_mtime else "未知"
+                short = f"文件监视：正常 · 轮询 {self.config.doc_watch_interval_ms / 1000:g} 秒 · 文件修改 {stamp}"
                 style = "Success.TLabel"
             elif state.code in {DOCX_STATUS_STALE, DOCX_STATUS_PAUSED}:
                 style = "Warning.TLabel"
@@ -3118,6 +3127,7 @@ class PaperAssistantApp:
             except tk.TclError:
                 pass
         self._sync_docx_watch_toolbar_controls()
+        self._update_source_context()
 
     def _handle_docx_watch_state(
         self, session: int, state: DocxWatchState
@@ -3933,7 +3943,8 @@ class PaperAssistantApp:
         self.ai_running = False
         self.ai_run_button.state(["!disabled"])
         self.ai_progress.stop()
-        self.ai_status_var.set(f"完成，用时 {result.elapsed_seconds:.1f}s")
+        self.ai_status_var.set(f"已返回 · {result.elapsed_seconds:.1f}s")
+        self.ai_run_button.configure(text="重新生成")
         self.last_ai_result = result
         self._set_ai_output(result.text)
         self._set_ai_action_buttons(True)
@@ -3965,7 +3976,8 @@ class PaperAssistantApp:
         self.ai_running = False
         self.ai_run_button.state(["!disabled"])
         self.ai_progress.stop()
-        self.ai_status_var.set("失败")
+        self.ai_status_var.set("请求失败")
+        self.ai_run_button.configure(text="生成结果")
         self.last_ai_result = None
         self._set_ai_output(f"调用失败：\n{message}")
         self._set_ai_action_buttons(False)
@@ -3979,11 +3991,14 @@ class PaperAssistantApp:
         self.ai_output.delete("1.0", tk.END)
         if text:
             self.ai_output.insert("1.0", text)
+        self.ai_output.edit_modified(True)
+        self._on_ai_output_modified()
 
     def _set_ai_action_buttons(self, enabled: bool) -> None:
         for widget in (
             self.ai_replace_button,
             self.ai_insert_button,
+            self.ai_copy_button,
         ):
             if enabled:
                 widget.state(["!disabled"])
@@ -4093,7 +4108,8 @@ class PaperAssistantApp:
         self._set_ai_output("")
         self.last_ai_result = None
         self._set_ai_action_buttons(False)
-        self.ai_status_var.set("")
+        self.ai_status_var.set("Ctrl+Enter 生成")
+        self.ai_run_button.configure(text="生成结果")
         self.ai_context = None
 
     # ==================================================================
@@ -4127,17 +4143,18 @@ class PaperAssistantApp:
 
         for record in records:
             note = record.note.replace("\n", " ")[:40]
-            marker = "★ " if record.version_id == self.current_version_id else ""
+            is_current = record.version_id == self.current_version_id
             self.version_tree.insert(
                 "",
                 tk.END,
                 iid=record.version_id,
                 values=(
+                    "当前" if is_current else "",
                     self._format_version_time(record.created_at),
                     _SOURCE_LABELS.get(record.source, record.source),
                     self._display_document_name(record.document_name),
                     record.char_count,
-                    marker + note,
+                    note,
                 ),
             )
 
@@ -4463,6 +4480,12 @@ class PaperAssistantApp:
             f"{document_part} · {format_size(len(snapshot.text))}"
         )
         self.version_preview_title_var.set(title)
+        detail = snapshot.record.document_name or "未记录来源文档"
+        note = snapshot.record.note or "无版本说明"
+        self.version_preview_title_var.set(
+            f"{self._format_version_time(snapshot.record.created_at)} · {format_size(len(snapshot.text))}\n"
+            f"来源：{detail}\n{note[:160]}"
+        )
         text = snapshot.text
         if len(text) > _PREVIEW_LIMIT:
             text = (
@@ -4941,9 +4964,10 @@ class PaperAssistantApp:
             elif kind == "word_error":
                 self.word_reading = False
                 self.word_button.state(["!disabled"])
+                if hasattr(self, "word_read_button"):
+                    self.word_read_button.state(["!disabled"])
                 hint = (
-                    "\n\n如果使用的是 WPS：请点工具栏左侧的"
-                    "“监视 WPS/Word 文件…”或“监视当前 WPS 文档”。"
+                    "\n\n如果使用的是 WPS：请从顶部“选择来源”选择文件。"
                     "文件监视不需要 COM，在 WPS 中保存后自动镜像。"
                 )
                 self._set_status(
@@ -5017,7 +5041,8 @@ class PaperAssistantApp:
             "danger": "Danger.TLabel",
         }
         try:
-            self.status_var.set(message)
+            self._last_status_message = message
+            self.status_var.set(message.splitlines()[0] if message else "")
             self.status_label.configure(style=style_map.get(kind, "Info.TLabel"))
         except (tk.TclError, AttributeError):
             pass
@@ -5060,6 +5085,7 @@ class PaperAssistantApp:
             self._section_after_id,
             self._queue_after_id,
             self._preview_after_id,
+            self._layout_after_id,
         ):
             if after_id:
                 try:
@@ -5178,7 +5204,7 @@ class VersionCompareWindow:
         text = tk.Text(
             frame,
             wrap=tk.NONE,
-            font=_COMPARE_FONT,
+            font=self.app.editor_font,
             tabs=(40,),
             padx=8,
             pady=6,
@@ -5196,7 +5222,7 @@ class VersionCompareWindow:
         )
         hscroll.grid(row=2, column=0, sticky="ew")
         text.configure(xscrollcommand=hscroll.set)
-        text.tag_configure("lineno", foreground=_COMPARE_LINENO_FG)
+        text.tag_configure("lineno", foreground=COLORS["muted"])
         text.tag_configure(
             "del",
             background=_COMPARE_DEL_BG,

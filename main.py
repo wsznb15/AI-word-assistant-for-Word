@@ -19,6 +19,7 @@ import ctypes
 import logging
 import sys
 import traceback
+from pathlib import Path
 from tkinter import Tk, messagebox
 
 from paper_assistant import __app_name__, __version__
@@ -26,7 +27,7 @@ from paper_assistant.config import AppConfig
 from paper_assistant.crypto import CipherError, LocalCipher
 from paper_assistant.gui import PaperAssistantApp
 from paper_assistant.logging_setup import setup_logging
-from paper_assistant.paths import application_dir
+from paper_assistant.paths import application_dir, is_dir_writable, user_data_dir
 from paper_assistant.storage import StorageError
 from paper_assistant.versions import VersionError
 
@@ -175,7 +176,7 @@ def _run_self_test() -> int:
     def check_anthropic() -> str:
         import anthropic
 
-        anthropic.Anthropic(api_key="self-test-key")
+        anthropic.Anthropic(api_key="sk-ant-self-test")
         version = importlib.metadata.version("anthropic")
         return f"anthropic {version} ok"
 
@@ -273,14 +274,60 @@ def _run_self_test() -> int:
         "success": all(item.get("ok") for item in checks.values()),
         "checks": checks,
     }
-    target = application_dir() / "self_test_result.json"
-    try:
-        target.write_text(
-            json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-    except OSError:
-        pass
+    # 程序目录只读时（例如放在 Program Files）仍要能为当前用户写自检结果。
+    result_dir = application_dir()
+    if not is_dir_writable(result_dir):
+        try:
+            result_dir = user_data_dir()
+            result_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            result_dir = None  # type: ignore[assignment]
+    target = result_dir / "self_test_result.json" if result_dir else None
+    if target is not None:
+        try:
+            target.write_text(
+                json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except OSError:
+            pass
     return 0 if report["success"] else 1
+
+
+def _select_config(app_dir: Path) -> tuple[AppConfig, Path]:
+    """选择配置文件；程序目录不可写时回退到当前用户目录。
+
+    这样放在 Program Files 等普通用户不可写的目录时，不需要以管理员身份
+    运行也能保存配置、日志和论文数据。
+    """
+    config_path = app_dir / "config.ini"
+    if is_dir_writable(app_dir):
+        return AppConfig.load(config_path), config_path
+
+    fallback_dir = user_data_dir()
+    fallback_dir.mkdir(parents=True, exist_ok=True)
+    fallback_config = fallback_dir / "config.ini"
+    if fallback_config.exists():
+        return AppConfig.load(fallback_config), fallback_config
+    if config_path.exists():
+        config = AppConfig.load(config_path)
+        config.config_path = fallback_config
+        config.data_dir = "data"
+        config.issues.append(
+            f"程序目录不可写，配置与数据已自动切换到：{fallback_dir}"
+            "（原程序目录中的论文数据不会自动复制，可在设置中迁移）"
+        )
+        try:
+            config.save()
+        except OSError as exc:
+            config.issues.append(f"回退配置写入失败：{exc}")
+        return config, fallback_config
+
+    config = AppConfig(config_path=fallback_config)
+    config.save()
+    config.issues.append(
+        f"程序目录不可写，已创建用户配置与数据目录：{fallback_dir}"
+    )
+    return config, fallback_config
 
 
 def main() -> int:
@@ -291,16 +338,14 @@ def main() -> int:
     # 源码运行时是项目根目录；exe 运行时是 exe 所在目录。
     # 这样打包后的 config.ini 与 data/ 不会写进 PyInstaller 临时解压目录。
     app_dir = application_dir()
-    config_path = app_dir / "config.ini"
-
-    # 读取配置本身已对格式错误做了容错；这里防御磁盘权限等极端情况。
     try:
-        config = AppConfig.load(config_path)
+        config, config_path = _select_config(app_dir)
     except Exception as exc:
         _fatal_dialog(
             "无法读取配置",
-            f"读取 config.ini 失败：\n{exc}\n\n"
-            f"请检查文件是否可读，或删除后重新启动以生成默认配置。",
+            f"读取或创建 config.ini 失败：\n{exc}\n\n"
+            f"程序目录：{app_dir}\n"
+            f"用户数据目录：{user_data_dir()}",
         )
         return 1
 
@@ -316,6 +361,7 @@ def main() -> int:
         return 1
 
     logger.info("%s v%s 正在启动", __app_name__, __version__)
+    logger.info("配置：%s；数据目录：%s", config_path, config.resolved_data_dir)
     for issue in config.issues:
         logger.warning("配置提示：%s", issue)
 

@@ -11,7 +11,9 @@
 
 from __future__ import annotations
 
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -40,3 +42,26 @@ def resource_path(*parts: str) -> Path:
     base = getattr(sys, "_MEIPASS", None)
     root = Path(base) if base else application_dir()
     return root.joinpath(*parts)
+
+
+def is_dir_writable(path: str | Path) -> bool:
+    """检查目录能否由当前普通用户写入（不依赖管理员权限）。
+
+    只创建一个短生命周期的临时文件，不写入配置或论文数据。
+    """
+    target = Path(path)
+    try:
+        target.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            dir=target, prefix=".paper-assistant-write-test-", delete=True
+        ):
+            return True
+    except OSError:
+        return False
+
+
+def user_data_dir() -> Path:
+    """返回当前用户可写的本地数据目录，用于程序目录只读时的回退。"""
+    base = os.environ.get("LOCALAPPDATA")
+    root = Path(base) if base else Path.home() / "AppData" / "Local"
+    return root / "论文实时写作助手"

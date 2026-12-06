@@ -41,6 +41,10 @@ desktop.ini
 config.local.ini
 config.*.local.ini
 
+# 本地分析方案与含个人信息的界面截图，绝不发布
+docs/
+界面视觉优化_*.png
+
 # 构建/可执行文件
 *.exe
 *.pyd
